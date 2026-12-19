@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "airout"
+version = "0.1.0"
+description = "Send Windows system audio to AirPlay speakers (HomePod, HomePod mini) from the command line."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+keywords = ["airplay", "homepod", "windows", "audio", "wasapi", "loopback"]
+classifiers = [
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio",
+]
+dependencies = [
+    # airout hooks into a few pyatv internals (see src/airout/hooks.py), so the
+    # minor version is pinned on purpose.
+    "pyatv>=0.18,<0.19",
+    # pyatv 0.18 calls the srptools 1.x API; srptools 2 breaks pairing.
+    "srptools<2",
+    "PyAudioWPatch>=0.2.12",
+    "pycaw>=20240210",
+    "numpy>=1.26",
+]
+
+[project.scripts]
+airout = "airout.cli:main"
+
+[project.gui-scripts]
+airout-gui = "airout.gui:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/airout"]

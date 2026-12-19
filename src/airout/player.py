@@ -1,0 +1,318 @@
+"""The streaming loop that every front end shares.
+
+A front end supplies two things:
+
+* a *view* with ``header``, ``started``, ``message`` and ``draw`` methods, and
+* a ``commands`` callable that returns what the user asked for since the last
+  call, as tuples: ``("quit",)``, ``("stop",)``, ``("volume_step", 5)``,
+  ``("volume", 40)``, ``("latency", 250)``, ``("latency_step", -50)``,
+  ``("buffer", 40)``, ``("max_volume", 60)``, ``("mute", True)`` (``None``
+  toggles) and ``("source", "text")``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass
+from typing import Callable, Iterable, Optional, Tuple
+
+from airout import config
+
+DEFAULT_LATENCY_MS = 300
+DEFAULT_BUFFER_MS = 30
+DEFAULT_MAX_VOLUME = 50
+MIN_LATENCY_MS, MAX_LATENCY_MS = 50, 2000
+MIN_BUFFER_MS, MAX_BUFFER_MS = 10, 200
+LATENCY_STEP_MS = 50
+VOLUME_STEP = 5
+MAX_RECONNECTS = 5
+
+Command = Tuple
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+@dataclass
+class StreamOptions:
+    latency_ms: int = DEFAULT_LATENCY_MS
+    buffer_ms: float = DEFAULT_BUFFER_MS
+    volume: Optional[float] = None  # None = follow the Windows volume
+    max_volume: float = DEFAULT_MAX_VOLUME  # speaker level at Windows 100 %
+    mute_local: bool = False
+    source: Optional[str] = None
+    duration: Optional[float] = None
+    persistent: bool = False  # keep reconnecting for as long as it takes
+
+
+def saved_options() -> StreamOptions:
+    """Options as they were last left, with anything unusable replaced."""
+    saved = config.load()
+    options = StreamOptions()
+
+    def number(key: str, low: float, high: float, default: float) -> float:
+        try:
+            value = float(saved.get(key, default))
+        except (TypeError, ValueError):
+            return default
+        return value if low <= value <= high else default
+
+    options.latency_ms = int(
+        number("latency_ms", MIN_LATENCY_MS, MAX_LATENCY_MS, DEFAULT_LATENCY_MS)
+    )
+    options.buffer_ms = number("buffer_ms", MIN_BUFFER_MS, MAX_BUFFER_MS, DEFAULT_BUFFER_MS)
+    options.max_volume = number("max_volume", 1, 100, DEFAULT_MAX_VOLUME)
+    options.mute_local = saved.get("mute_local") is True
+    return options
+
+
+_REMEMBERED = {
+    "latency": "latency_ms",
+    "latency_step": "latency_ms",
+    "buffer": "buffer_ms",
+    "max_volume": "max_volume",
+    "mute": "mute_local",
+}
+
+
+def apply_setting(command: Command, options: StreamOptions) -> bool:
+    """Carry out a command that changes an option, and remember the new value.
+
+    Returns True if a running stream has to restart for it to take effect.
+    """
+    name = command[0]
+    value = command[1] if len(command) > 1 else None
+    before = (options.latency_ms, options.buffer_ms, options.source)
+    if name == "latency":
+        options.latency_ms = int(_clamp(value, MIN_LATENCY_MS, MAX_LATENCY_MS))
+    elif name == "latency_step":
+        options.latency_ms = int(
+            _clamp(options.latency_ms + value, MIN_LATENCY_MS, MAX_LATENCY_MS)
+        )
+    elif name == "buffer":
+        options.buffer_ms = float(_clamp(value, MIN_BUFFER_MS, MAX_BUFFER_MS))
+    elif name == "max_volume":
+        options.max_volume = float(_clamp(value, 1, 100))
+    elif name == "mute":
+        options.mute_local = (not options.mute_local) if value is None else bool(value)
+    elif name == "source":
+        options.source = value or None
+    else:
+        return False
+    if name in _REMEMBERED:
+        key = _REMEMBERED[name]
+        config.save(**{key: getattr(options, key)})
+    return before != (options.latency_ms, options.buffer_ms, options.source)
+
+
+class VolumeFollower:
+    """Decides what the speaker volume should be.
+
+    By default the speaker follows the Windows volume: the volume keys, the
+    taskbar slider and the mute button all act on the AirPlay speaker. With a
+    fixed level (``--volume``) Windows is ignored.
+
+    Windows at 100 % maps to ``ceiling``, not to the speaker's own 100 %.
+    Outputs such as HDMI monitors routinely sit at 100 % in Windows, and a
+    HomePod at full volume is far louder than anyone means it to be.
+    """
+
+    def __init__(self, local, fixed: Optional[float], ceiling: float = 100.0) -> None:
+        self.local = local
+        self.fixed = fixed
+        self.ceiling = ceiling
+        self.sent: Optional[float] = None  # last level the speaker accepted
+
+    def target(self) -> Optional[float]:
+        """Level the speaker should be at; None = leave it alone."""
+        if self.fixed is not None:
+            return self.fixed
+        if self.local is None:  # no local output device to follow
+            return None
+        # A mute airout applied itself (--mute-local) silences only the PC.
+        if self.local.muted and not self.local.mute_held:
+            return 0.0
+        return self.local.volume * self.ceiling / 100.0
+
+    def set(self, level: float) -> None:
+        """Move the volume control (the fixed level, or the Windows volume) to level."""
+        level = _clamp(level, 0.0, 100.0)
+        if self.fixed is not None:
+            self.fixed = level
+        elif self.local is not None:
+            self.local.set_volume(level)
+
+    def nudge(self, delta: float) -> None:
+        if self.fixed is not None:
+            self.set(self.fixed + delta)
+        elif self.local is not None:
+            self.set(self.local.volume + delta)
+
+    @property
+    def pc_muted(self) -> bool:
+        return self.local is not None and self.local.muted
+
+
+async def _drive(
+    session,
+    task: asyncio.Task,
+    follower: VolumeFollower,
+    options: StreamOptions,
+    view,
+    commands: Callable[[], Iterable[Command]],
+    deadline: Optional[float],
+) -> str:
+    """Watch one session: carry out commands, sync volume, redraw.
+
+    Returns what ended the session: quit, stop, restart, error or ended.
+    """
+    wanted = set()
+    announced = False
+    last_draw = 0.0
+    try:
+        while not task.done() and not wanted:
+            await asyncio.wait({task}, timeout=0.1)
+            if deadline is not None and time.perf_counter() >= deadline:
+                wanted.add("quit")
+            if session.streaming and not announced:
+                announced = True
+                # Only now, so the PC is not left silent while a connection is still being made.
+                if options.mute_local and follower.local is not None:
+                    follower.local.set_mute(True)
+                view.started(session)
+            for command in commands():
+                name = command[0]
+                if name in ("quit", "stop"):
+                    wanted.add(name)
+                elif name == "volume_step":
+                    follower.nudge(command[1])
+                elif name == "volume":
+                    follower.set(command[1])
+                else:
+                    if name == "mute" and follower.local is not None:
+                        muted = command[1] if len(command) > 1 else None
+                        muted = (not follower.local.muted) if muted is None else bool(muted)
+                        follower.local.set_mute(muted)
+                        command = ("mute", muted)
+                    if apply_setting(command, options):
+                        wanted.add("restart")
+                    follower.ceiling = options.max_volume
+            want = follower.target() if session.streaming else None
+            if want is not None and (follower.sent is None or abs(want - follower.sent) >= 0.5):
+                if await session.set_volume(want):
+                    follower.sent = want
+            now = time.perf_counter()
+            if now - last_draw >= 0.25:
+                last_draw = now
+                view.draw(session, follower)
+    finally:
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as ex:  # connection refused, dropped, ...
+            session.error = ex
+            if not wanted:
+                wanted.add("error")
+    for action in ("quit", "stop", "restart", "error"):
+        if action in wanted:
+            return action
+    return "ended"
+
+
+async def _wait(
+    seconds: float, commands: Callable[[], Iterable[Command]], options: StreamOptions
+) -> Optional[str]:
+    """Pause before reconnecting, still listening. Returns quit or stop if asked to."""
+    end = time.perf_counter() + seconds
+    while time.perf_counter() < end:
+        for command in commands():
+            if command[0] in ("quit", "stop"):
+                return command[0]
+            apply_setting(command, options)
+        await asyncio.sleep(0.1)
+    return None
+
+
+async def stream_to(
+    receiver, options: StreamOptions, view, commands: Callable[[], Iterable[Command]]
+) -> str:
+    """Stream to one receiver until the user stops. Returns quit, stop or failed."""
+    from airout.localout import LocalOutput
+    from airout.session import Session
+    from airout.winperf import RealtimeHints
+
+    try:
+        local = LocalOutput()
+    except Exception:  # no default output device, or its volume is not reachable
+        local = None
+    follower = VolumeFollower(local, options.volume, options.max_volume)
+    view.header(receiver, follower)
+    config.save(speaker=receiver.name)
+
+    # A stereo pair is reached through its leader, and which speaker that is
+    # cannot always be told from the scan. Start with the best guess (the one
+    # that worked last time, if the scan was undecided) and move on if it fails.
+    candidates = receiver.candidates
+    if not receiver.leader_known:
+        worked = config.load().get("address")
+        candidates.sort(key=lambda conf: str(conf.address) != worked)
+    which = 0
+
+    failures = 0
+    deadline = time.perf_counter() + options.duration if options.duration else None
+    try:
+        with RealtimeHints():
+            while True:
+                # Start at the right level so the first sound is not a surprise.
+                follower.sent = follower.target()
+                session = Session(
+                    receiver,
+                    latency_ms=options.latency_ms,
+                    buffer_ms=options.buffer_ms,
+                    volume=follower.sent,
+                    source=options.source,
+                    conf=candidates[which],
+                )
+                started = time.perf_counter()
+                task = asyncio.create_task(session.run())
+                action = await _drive(session, task, follower, options, view, commands, deadline)
+                lasted = time.perf_counter() - started
+                if lasted > 10 and len(candidates) > 1 and session.audio.buffer is not None:
+                    config.save(address=str(candidates[which].address))
+
+                if action in ("quit", "stop"):
+                    return action
+                if action == "restart":
+                    view.message(
+                        f"restarting: latency {options.latency_ms} ms, "
+                        f"buffer {options.buffer_ms:.0f} ms"
+                    )
+                    continue
+
+                # The stream ended on its own: report and reconnect.
+                if lasted > 30:
+                    failures = 0
+                failures += 1
+                error = session.error
+                reason = "stream ended" if error is None else (str(error) or type(error).__name__)
+                if failures > MAX_RECONNECTS and not options.persistent:
+                    view.message(f"error: {reason}; gave up after {MAX_RECONNECTS} attempts")
+                    return "failed"
+                if local is not None:
+                    local.restore()  # no stream, so the PC gets its own sound back meanwhile
+                which = (which + 1) % len(candidates)
+                via = f" via {candidates[which].address}" if len(candidates) > 1 else ""
+                delay = min(30, 2 ** min(failures, 5)) if options.persistent else 2
+                count = failures if options.persistent else f"{failures}/{MAX_RECONNECTS}"
+                view.message(f"{reason}; reconnecting{via} in {delay} s (attempt {count})...")
+                asked = await _wait(delay, commands, options)
+                if asked:
+                    return asked
+    finally:
+        if local is not None:
+            local.restore()
