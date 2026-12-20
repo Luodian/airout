@@ -249,6 +249,13 @@ class App:
         foot.pack(fill="x", side="bottom", pady=(px(10), 0))
         self.rescan = self._button(foot, "RESCAN", lambda: self._send("scan"), font=self.small, fg=MID)
         self.rescan.pack(side="left")
+        # a stereo pair: both speakers, and which of them is the left one
+        self.swap = self._label(foot, "", cursor="hand2", font=self.small)
+        self.swap.pack(side="right")
+        self.swap.bind("<Button-1>", lambda event: self._send("swap", None))
+        self.stereo = self._label(foot, "", cursor="hand2", font=self.small)
+        self.stereo.pack(side="right", padx=(px(12), px(12)))
+        self.stereo.bind("<Button-1>", lambda event: self._send("stereo", None))
 
         # scope and level
         signal = self._box(top, "SIGNAL")
@@ -354,7 +361,7 @@ class App:
         self._label(
             root,
             "SPACE engage/disengage   UP/DOWN receiver   O pc output   + - volume   "
-            "[ ] latency   M mute pc   R rescan   ESC quit",
+            "[ ] latency   M mute pc   P pair as l+r   X swap l/r   R rescan   ESC quit",
             fg=DIM, font=self.small,
         ).pack(anchor="w", padx=pad, pady=(px(8), px(10)))
 
@@ -493,6 +500,10 @@ class App:
             self._toggle_mute()
         elif char in ("o", "O"):
             self._next_output()
+        elif char in ("p", "P"):
+            self._send("stereo", None)
+        elif char in ("x", "X"):
+            self._send("swap", None)
         elif char in ("r", "R"):
             self._send("scan")
 
@@ -674,6 +685,17 @@ class App:
             self._set(self.notes["latency"], "speaker buffer   lower = snappier")
             self._set(self.notes["buffer"], "local jitter buffer")
         self._set(self.notes["max_volume"], "speaker level at windows volume 100")
+
+        self._set(
+            self.stereo,
+            f"[{'x' if options.stereo else ' '}] PAIR PLAYS LEFT + RIGHT",
+            FG if options.stereo else MID,
+        )
+        self._set(
+            self.swap,
+            f"[{'x' if options.swap else ' '}] SWAP L/R",
+            DIM if not options.stereo else (FG if options.swap else MID),
+        )
 
         self._draw_outputs(snap.outputs, snap.phase)
         muted = snap.pc_muted if live else options.mute_local

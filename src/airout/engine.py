@@ -165,6 +165,9 @@ class Engine:
             f"link up: {src.name} {src.sample_rate} Hz -> 44100 Hz, "
             f"speaker buffer {session.latency_ms} ms"
         )
+        note = getattr(session, "note", "")
+        if note:
+            self._say(note)
 
     def message(self, text: str) -> None:
         self._phase = "connecting"  # every message from the loop precedes a new attempt
@@ -330,6 +333,10 @@ class DemoEngine:
             self.options.max_volume = float(command[1])
         elif name == "source":
             self.options.source = command[1] or None
+        elif name in ("stereo", "swap"):
+            value = command[1] if len(command) > 1 else None
+            now_on = (not getattr(self.options, name)) if value is None else bool(value)
+            setattr(self.options, name, now_on)
         elif name == "output" and command[1] in self._outputs:
             self._output = command[1]
             self._log.append(f"pc output -> {self._output}")

@@ -59,6 +59,10 @@ makes its speakers up). `airout-gui` starts the same window without a console.
 - **MUTE THE PC OUTPUT WHILE AIRPLAY IS LIVE** silences that device for as long as the
   stream is up, and only then: with it on you hear the receiver alone, with it off the
   headphones or speakers keep playing as well. It moves along when you switch devices.
+- **PAIR PLAYS LEFT + RIGHT** (or `P`), under the receiver list, is for a HomePod stereo
+  pair: on, the left channel goes to one speaker and the right channel to the other; off,
+  one of the two plays everything. **SWAP L/R** (or `X`) exchanges the sides - a pair does
+  not tell a sender which of its speakers is the left one, so try it once.
 - The scope draws the newest 10 ms packet; the line under the dials shows the local
   buffer level, dropouts, packets the speaker asked for again, drift corrections and
   the CPU the whole program is using.
@@ -111,6 +115,8 @@ Options for `airout stream`:
 | `--mute-local` | Mute this PC's own speakers while streaming; restored on exit. |
 | `--max-volume 1-100` | Speaker level that Windows volume 100 stands for. Default 50. |
 | `--volume 0-100` | Keep the speaker at this level instead of following Windows. |
+| `--one-speaker` | Stereo pair: play through one of its speakers only (see below). |
+| `--swap` / `--no-swap` | Stereo pair: exchange left and right. Default: as last set. |
 | `--source TEXT` | Capture this output device instead of the default one. |
 | `--buffer MS` | Local jitter buffer. Default 30, or what you used last. |
 | `--duration SEC` | Stop by itself after this long. |
@@ -200,8 +206,15 @@ What was done for low latency and low overhead:
   and raises its priority one notch.
 - **Only the audio protocol is connected.** Remote-control and metadata channels are
   skipped.
-- **Stereo pairs are addressed through their leader**, and listed once. The two speakers
-  do not always agree on which of them that is, so if one refuses, the other is tried.
+- **A stereo pair is driven as two speakers.** Only Apple's own senders can address a
+  HomePod pair as one stereo device; any other sender that connects to it gets sound
+  from one of the two. So airout opens a stream to each speaker, sends the left channel
+  to one and the right channel to the other, and keeps both on one timeline: each packet
+  is filled with the audio that belongs at its position in time, whichever stream asks
+  and whenever, so the two speakers are told to play the same instant at the same
+  moment. One capture and one buffer feed both. If one speaker cannot be kept, the other
+  carries on alone. (`--one-speaker` does that from the start: the pair is then reached
+  through its leader, and if that one refuses, the other is tried.)
 - **Nothing is polled faster than needed.** Volume and keys are checked ten times a
   second; the display is redrawn four times a second.
 
@@ -241,7 +254,11 @@ floor - how low `--latency` can go depends on your Wi-Fi.
 - airout captures the default output device and follows it when the default changes
   (about a second of silence). With `--source`, it stays on the device you named.
 - One speaker (or one stereo pair) at a time. No multi-room.
-- airout patches four internals of pyatv 0.18 (all in `hooks.py`); the dependency is
+- How tightly the two speakers of a pair stay together depends on how well each of them
+  tracks the PC's clock over Wi-Fi, and has not been measured acoustically. Both streams
+  leave the PC within about a millisecond of each other; a speaker on a poor connection
+  can still drift or drop out by itself, and a short LATENCY makes that more likely.
+- airout patches five internals of pyatv 0.18 (all in `hooks.py`); the dependency is
   pinned for that reason.
 - Not affiliated with Apple. AirPlay and HomePod are trademarks of Apple Inc.
 
@@ -283,7 +300,9 @@ airout stream "Living Room" --mute-local    # 直接开始，并把电脑自己�
 Windows 当前播放的设备，也就是送到 AirPlay 的声音来源，点击另一个（或按 `O`）即可切换，和任务栏的
 声音菜单效果相同，正在进行的推流会在一两秒内跟过去；`MUTE THE PC OUTPUT WHILE AIRPLAY IS LIVE`
 只在推流期间静音这个设备：勾上就只有 AirPlay 音箱出声，不勾则耳机或音箱同时出声；音箱掉线会一直自动重连，
-期间电脑自己的声音会恢复。`airout shortcut --remove` 可删除快捷方式和开机启动。
+期间电脑自己的声音会恢复。音箱列表下面的 `PAIR PLAYS LEFT + RIGHT`（或按 `P`）用于 HomePod 立体声对：
+勾上时左声道送到其中一台、右声道送到另一台；不勾则只由其中一台播放全部声音。`SWAP L/R`（或按 `X`）
+交换左右——立体声对不会告诉发送端哪一台是左边，试一次就知道了。`airout shortcut --remove` 可删除快捷方式和开机启动。
 
 终端里运行时的按键：`+` `-` 调音量，`[` `]` 把延迟调低 / 调高 50 毫秒，`m` 切换电脑静音，
 `s` 停止并回到音箱列表，`q` 退出。
@@ -295,6 +314,10 @@ Windows 当前播放的设备，也就是送到 AirPlay 的声音来源，点击
   网络好可以用 `[` 往下调，直到声音开始断续，再调回一两档；调好的值会被记住。
   界面里的 packets resent 是音箱要求重发的包数，持续上涨说明延迟设得太低。
 - **看视频**：延迟无法完全消除，请在播放器里设置音频延迟补偿来对齐画面。
+- **立体声对**：只有苹果自己的设备能把一对 HomePod 当成一个立体声设备来推流，其他发送端连上去只有其中
+  一台出声。所以 airout 给两台各开一路流，左声道给一台、右声道给另一台，并让两路流共用同一条时间线
+  （同一时刻的声音在两台上被安排在同一时刻播放）。两台之间实际能对得多齐取决于各自的 Wi‑Fi，没有做声学实测；
+  其中一台连不上时会自动退回只用一台。命令行里用 `--one-speaker` 只用一台，`--swap` 交换左右。
 
 ### 优化前后对比
 

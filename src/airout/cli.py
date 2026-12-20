@@ -106,6 +106,17 @@ def _parser() -> argparse.ArgumentParser:
         help="mute this PC's own output while streaming (restored on exit)",
     )
     p_stream.add_argument(
+        "--one-speaker",
+        action="store_true",
+        help="for a stereo pair: play through one of its speakers only, instead of "
+        "left on one and right on the other",
+    )
+    p_stream.add_argument(
+        "--swap",
+        action=argparse.BooleanOptionalAction,
+        help="for a stereo pair: exchange left and right (default: as last set)",
+    )
+    p_stream.add_argument(
         "--source", metavar="TEXT", help="capture this output device instead of the default one"
     )
     p_stream.add_argument("--scan-timeout", type=float, default=3.0, metavar="SEC")
@@ -173,6 +184,10 @@ def _stream_options(args):
 
     options = saved_options()
     options.mute_local = args.mute_local
+    if args.one_speaker:
+        options.stereo = False
+    if args.swap is not None:
+        options.swap = args.swap
     options.source = args.source
     options.duration = args.duration
     checks = (

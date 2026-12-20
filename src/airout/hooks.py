@@ -1,6 +1,6 @@
 """The few places where airout reaches into pyatv internals.
 
-pyatv's public API streams files. A live, low-latency source needs three small
+pyatv's public API streams files. A live, low-latency source needs a few small
 changes, all applied here and nowhere else. They are written against pyatv
 0.18 - that is why pyproject.toml pins the minor version.
 
@@ -14,6 +14,14 @@ changes, all applied here and nowhere else. They are written against pyatv
    packets in bursts.
 4. Packets the receiver asks to have resent are counted. A rising count is the
    sign that the network cannot keep up with the chosen latency.
+5. The stream's clock starts with its first packet. pyatv starts it several
+   requests earlier, so the audio is always that much "late" by its own
+   timeline: 15 ms on a good link, 250 ms on a poor one. That time comes out
+   of the receiver's buffer, and it differs from speaker to speaker, which
+   two speakers playing the same thing cannot have. The first sync packet is
+   held back until then for the same reason. A source that has a ``bind``
+   method is handed the stream's context at that moment, so it can tell which
+   position on the common timeline each packet belongs to.
 """
 
 from __future__ import annotations
@@ -23,6 +31,7 @@ from typing import Optional
 
 from pyatv.protocols import raop as _raop
 from pyatv.protocols.raop import stream_client as _stream_client
+from pyatv.protocols.raop import timing as _timing
 from pyatv.protocols.raop.audio_source import AudioSource
 from pyatv.protocols.raop.protocols import StreamContext
 
@@ -32,6 +41,7 @@ _latency_frames: Optional[int] = None
 
 class _Stats:
     resent_packets = 0
+    resent_by: dict = {}  # the same, per speaker address
 
 
 stats = _Stats()
@@ -81,6 +91,32 @@ def install() -> None:
 
     def retransmit(self, request, addr):
         stats.resent_packets += request.lost_packets
+        stats.resent_by[addr[0]] = stats.resent_by.get(addr[0], 0) + request.lost_packets
         return original_retransmit(self, request, addr)
 
     _stream_client.ControlClient._retransmit_lost_packets = retransmit
+
+    start_sync = _stream_client.ControlClient.start
+
+    def hold_sync(self, addr):
+        self._airout_sync_to = addr  # started by stream_data below
+
+    _stream_client.ControlClient.start = hold_sync
+
+    original_stream_data = _stream_client.StreamClient._stream_data
+
+    async def stream_data(self, source, transport):
+        context = self.context
+        shift = _timing.ntp2ts(_timing.ntp_now(), context.sample_rate) - context.head_ts
+        context.start_ts += shift  # both, so that the RTP time already announced stays valid
+        context.head_ts += shift
+        addr = getattr(self.control_client, "_airout_sync_to", None)
+        if addr is not None:
+            self.control_client._airout_sync_to = None
+            start_sync(self.control_client, addr)
+        bind = getattr(source, "bind", None)
+        if bind is not None:
+            bind(context)
+        return await original_stream_data(self, source, transport)
+
+    _stream_client.StreamClient._stream_data = stream_data

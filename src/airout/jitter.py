@@ -113,3 +113,123 @@ class JitterBuffer:
     def _reset_drift(self) -> None:
         self._ema = float(self._target_frames)
         self._debt = 0.0
+
+
+class SharedBuffer:
+    """One capture feeding several senders that must stay sample-aligned.
+
+    Two speakers that play the two channels of one recording have to play the
+    same instant of it at the same moment. Each sender's stream runs on a
+    timeline that follows the wall clock, and the speaker plays whatever was
+    sent at position P a fixed time after P. So the senders do not take turns
+    at a queue: each asks for the frames that belong at its own position, and
+    two senders asking about the same position get the same frames, whenever
+    they ask.
+
+    Everything else is as in :class:`JitterBuffer`: a cushion of ``target_ms``
+    between the newest audio and the sender that is furthest ahead, silence
+    when nothing is being played, and single-frame slips against clock drift.
+    """
+
+    def __init__(
+        self, rate: int, target_ms: float, readers: int = 2,
+        max_ms: float = 250.0, keep_ms: float = 1000.0,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._rate = rate
+        self._readers = readers
+        self._target = max(1, int(rate * target_ms / 1000))
+        self._max = int(rate * max_ms / 1000)
+        self._keep = int(rate * keep_ms / 1000)
+        self._buf = bytearray()
+        self._first = 0  # index, in frames written so far, of the first frame still held
+        self._written = 0
+        self._origin: Optional[int] = None  # timeline position of index 0; None = not playing
+        self._lead = 0  # one past the newest index any sender has taken
+        self._heads: dict = {}  # sender -> (position, when) of its latest request
+        self._ema = float(self._target)
+        self._debt = 0.0
+        self._last_write = 0.0
+        self.underruns = 0
+        self.overruns = 0
+        self.slips = 0
+
+    @property
+    def fill_ms(self) -> float:
+        behind = self._written - (self._lead if self._origin is not None else self._first)
+        return max(0, behind) * 1000.0 / self._rate
+
+    def write(self, frames: np.ndarray) -> None:
+        """Add int16 frames of shape (n, 2). Called on the capture thread."""
+        n = len(frames)
+        if n == 0:
+            return
+        if self._origin is not None and n > 8:
+            fill = self._written - self._lead + n
+            self._ema += (fill - self._ema) * _EMA_ALPHA
+            debt = self._debt + (self._ema - self._target) * _SLIP_GAIN
+            self._debt = max(-_MAX_DEBT, min(_MAX_DEBT, debt))
+            if self._debt >= 1.0:
+                frames = np.delete(frames, _most_alike(frames), axis=0)
+                self._debt -= 1.0
+                self.slips += 1
+            elif self._debt <= -1.0:
+                i = _most_alike(frames)
+                mid = (frames[i].astype(np.int32) + frames[i + 1]) // 2
+                frames = np.insert(frames, i + 1, mid.astype(np.int16), axis=0)
+                self._debt += 1.0
+                self.slips += 1
+
+        data = frames.astype(">i2").tobytes()
+        with self._lock:
+            self._buf += data
+            self._written += len(frames)
+            if self._origin is None:
+                self._drop_before(self._written - self._target)  # only the newest cushion
+            elif self._written - self._lead > self._max:
+                self._origin = None  # the senders fell far behind: start over
+                self.overruns += 1
+                self._drop_before(self._written - self._target)
+            else:
+                self._drop_before(self._lead - self._keep)
+        self._last_write = perf_counter()
+
+    def _drop_before(self, index: int) -> None:
+        if index > self._first:
+            del self._buf[: (index - self._first) * BYTES_PER_FRAME]
+            self._first = index
+
+    def read(self, sender: object, position: int, nframes: int) -> Optional[bytes]:
+        """Frames for ``position`` on the timeline, or None when silence should be sent."""
+        now = perf_counter()
+        with self._lock:
+            self._heads[sender] = (position, now)
+            if self._origin is None:
+                if len(self._heads) < self._readers or self._written - self._first < self._target:
+                    return None
+                # Start with the cushion between the newest audio and the sender
+                # that is furthest ahead; the others then read older audio.
+                lead = max(p + (now - t) * self._rate for p, t in self._heads.values())
+                self._origin = int(round(lead)) - (self._written - self._target)
+                self._lead = self._written - self._target
+                self._ema = float(self._target)
+                self._debt = 0.0
+            index = position - self._origin
+            if index + nframes > self._written:
+                self._origin = None
+                self._drop_before(self._written)  # what is left was sent already: refill first
+                # Running dry right after a write is a real underrun; running
+                # dry long after one just means nothing is being played.
+                if now - self._last_write < 0.05:
+                    self.underruns += 1
+                return None
+            if index < self._first:
+                return None  # from before the start, or too long ago to still have
+            if index + nframes > self._lead:
+                self._lead = index + nframes
+            at = (index - self._first) * BYTES_PER_FRAME
+            return bytes(self._buf[at : at + nframes * BYTES_PER_FRAME])
+
+    def forget(self, sender: object) -> None:
+        with self._lock:
+            self._heads.pop(sender, None)

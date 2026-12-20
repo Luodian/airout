@@ -6,8 +6,9 @@ A front end supplies two things:
 * a ``commands`` callable that returns what the user asked for since the last
   call, as tuples: ``("quit",)``, ``("stop",)``, ``("volume_step", 5)``,
   ``("volume", 40)``, ``("latency", 250)``, ``("latency_step", -50)``,
-  ``("buffer", 40)``, ``("max_volume", 60)``, ``("mute", True)`` (``None``
-  toggles) and ``("source", "text")``.
+  ``("buffer", 40)``, ``("max_volume", 60)``, ``("mute", True)``,
+  ``("stereo", True)``, ``("swap", True)`` (``None`` toggles those three) and
+  ``("source", "text")``.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ MIN_BUFFER_MS, MAX_BUFFER_MS = 10, 200
 LATENCY_STEP_MS = 50
 VOLUME_STEP = 5
 MAX_RECONNECTS = 5
+PAIR_TRIES = 3
 
 Command = Tuple
 
@@ -42,6 +44,8 @@ class StreamOptions:
     volume: Optional[float] = None  # None = follow the Windows volume
     max_volume: float = DEFAULT_MAX_VOLUME  # speaker level at Windows 100 %
     mute_local: bool = False
+    stereo: bool = True  # a stereo pair plays left on one speaker, right on the other
+    swap: bool = False  # ... the other way round
     source: Optional[str] = None
     duration: Optional[float] = None
     persistent: bool = False  # keep reconnecting for as long as it takes
@@ -65,6 +69,8 @@ def saved_options() -> StreamOptions:
     options.buffer_ms = number("buffer_ms", MIN_BUFFER_MS, MAX_BUFFER_MS, DEFAULT_BUFFER_MS)
     options.max_volume = number("max_volume", 1, 100, DEFAULT_MAX_VOLUME)
     options.mute_local = saved.get("mute_local") is True
+    options.stereo = saved.get("stereo") is not False
+    options.swap = saved.get("swap") is True
     return options
 
 
@@ -74,6 +80,8 @@ _REMEMBERED = {
     "buffer": "buffer_ms",
     "max_volume": "max_volume",
     "mute": "mute_local",
+    "stereo": "stereo",
+    "swap": "swap",
 }
 
 
@@ -84,7 +92,7 @@ def apply_setting(command: Command, options: StreamOptions) -> bool:
     """
     name = command[0]
     value = command[1] if len(command) > 1 else None
-    before = (options.latency_ms, options.buffer_ms, options.source)
+    before = (options.latency_ms, options.buffer_ms, options.source, options.stereo, options.swap)
     if name == "latency":
         options.latency_ms = int(_clamp(value, MIN_LATENCY_MS, MAX_LATENCY_MS))
     elif name == "latency_step":
@@ -97,6 +105,10 @@ def apply_setting(command: Command, options: StreamOptions) -> bool:
         options.max_volume = float(_clamp(value, 1, 100))
     elif name == "mute":
         options.mute_local = (not options.mute_local) if value is None else bool(value)
+    elif name == "stereo":
+        options.stereo = (not options.stereo) if value is None else bool(value)
+    elif name == "swap":
+        options.swap = (not options.swap) if value is None else bool(value)
     elif name == "source":
         options.source = value or None
     else:
@@ -104,7 +116,22 @@ def apply_setting(command: Command, options: StreamOptions) -> bool:
     if name in _REMEMBERED:
         key = _REMEMBERED[name]
         config.save(**{key: getattr(options, key)})
-    return before != (options.latency_ms, options.buffer_ms, options.source)
+    return before != (
+        options.latency_ms, options.buffer_ms, options.source, options.stereo, options.swap
+    )
+
+
+def pair_sides(receiver, options: StreamOptions) -> Optional[tuple]:
+    """(left, right) speakers of a stereo pair that is to play in stereo, else None.
+
+    A pair does not say which of its speakers is the left one. The order of
+    their names is at least the same every time; ``swap`` turns it round.
+    """
+    members = list(getattr(receiver, "members", None) or ())
+    if not options.stereo or len(members) != 2:
+        return None
+    left, right = sorted(members, key=lambda conf: (str(conf.name), str(conf.address)))
+    return (right, left) if options.swap else (left, right)
 
 
 class VolumeFollower:
@@ -314,7 +341,7 @@ async def stream_to(
     receiver, options: StreamOptions, view, commands: Callable[[], Iterable[Command]]
 ) -> str:
     """Stream to one receiver until the user stops. Returns quit, stop or failed."""
-    from airout.session import Session
+    from airout.session import PairSession, Session
     from airout.winperf import RealtimeHints
 
     local = _local_output()
@@ -341,6 +368,7 @@ async def stream_to(
             )
         candidates = ordered
     which = 0
+    pair_failures = 0  # in a row; after a few, one speaker has to do
 
     failures = 0
     deadline = time.perf_counter() + options.duration if options.duration else None
@@ -349,20 +377,45 @@ async def stream_to(
             while True:
                 # Start at the right level so the first sound is not a surprise.
                 follower.sent = follower.target()
-                session = Session(
-                    receiver,
-                    latency_ms=options.latency_ms,
-                    buffer_ms=options.buffer_ms,
-                    volume=follower.sent,
-                    source=options.source,
-                    conf=candidates[which],
-                )
+                sides = pair_sides(receiver, options) if pair_failures < PAIR_TRIES else None
+                if sides is not None:
+                    session = PairSession(
+                        receiver,
+                        left=sides[0],
+                        right=sides[1],
+                        latency_ms=options.latency_ms,
+                        buffer_ms=options.buffer_ms,
+                        volume=follower.sent,
+                        source=options.source,
+                    )
+                else:
+                    session = Session(
+                        receiver,
+                        latency_ms=options.latency_ms,
+                        buffer_ms=options.buffer_ms,
+                        volume=follower.sent,
+                        source=options.source,
+                        conf=candidates[which],
+                    )
                 started = time.perf_counter()
                 task = asyncio.create_task(session.run())
                 action = await _drive(session, task, follower, options, view, commands, deadline)
                 lasted = time.perf_counter() - started
-                if lasted > 10 and len(candidates) > 1 and session.audio.buffer is not None:
+                if sides is None and lasted > 10 and len(candidates) > 1 \
+                        and session.audio.buffer is not None:
                     config.save(address=str(candidates[which].address))
+                if sides is not None:
+                    if lasted > 30 or action == "restart":
+                        pair_failures = 0
+                    elif action in ("error", "ended"):
+                        pair_failures += 1
+                        if pair_failures == PAIR_TRIES:
+                            view.message(
+                                "could not keep both speakers of the pair playing; "
+                                "going on with one (disengage and engage to try both again)"
+                            )
+                elif action == "restart":
+                    pair_failures = 0  # settings changed: both speakers get another chance
 
                 if action in ("quit", "stop"):
                     return action
@@ -393,8 +446,10 @@ async def stream_to(
                     return "failed"
                 if local is not None:
                     local.restore()  # no stream, so the PC gets its own sound back meanwhile
-                which = (which + 1) % len(candidates)
-                via = f" via {candidates[which].address}" if len(candidates) > 1 else ""
+                single = sides is None or pair_failures >= PAIR_TRIES
+                if sides is None:
+                    which = (which + 1) % len(candidates)
+                via = f" via {candidates[which].address}" if single and len(candidates) > 1 else ""
                 delay = min(30, 2 ** min(failures, 5)) if options.persistent else 2
                 count = failures if options.persistent else f"{failures}/{MAX_RECONNECTS}"
                 view.message(f"{reason}; reconnecting{via} in {delay} s (attempt {count})...")

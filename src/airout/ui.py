@@ -129,6 +129,8 @@ class LineView:
     def started(self, session) -> None:
         src = session.audio.capture.source
         self.message(f"capturing: {src.name} ({src.sample_rate} Hz)")
+        if getattr(session, "note", ""):
+            print(session.note)
         print(KEYS_HELP)
 
     def message(self, text: str) -> None:
