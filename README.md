@@ -52,8 +52,13 @@ makes its speakers up). `airout-gui` starts the same window without a console.
   speaker level that Windows 100 stands for.
 - **LATENCY** and **BUFFER** are the speaker-side and local buffers. Changing either
   restarts the stream, which takes about a second.
-- **MUTE THIS PC WHILE LIVE** silences the PC's own output for as long as the stream is
-  up, and only then. **SOURCE** steps through the output devices that can be captured.
+- **PC OUTPUT** lists this PC's own output devices (headphones, monitor, speakers). The
+  marked one is where Windows plays, and so what goes to the receiver. Click another one
+  (or press `O`) to make Windows play there instead, exactly like the taskbar's sound
+  menu; a running stream follows within a second or two.
+- **MUTE THE PC OUTPUT WHILE AIRPLAY IS LIVE** silences that device for as long as the
+  stream is up, and only then: with it on you hear the receiver alone, with it off the
+  headphones or speakers keep playing as well. It moves along when you switch devices.
 - The scope draws the newest 10 ms packet; the line under the dials shows the local
   buffer level, dropouts, packets the speaker asked for again, drift corrections and
   the CPU the whole program is using.
@@ -274,7 +279,10 @@ airout stream "Living Room" --mute-local    # 直接开始，并把电脑自己�
 
 控制窗口里：`ENGAGE / DISENGAGE`（或空格）开关推流；`VOLUME` 是 Windows 音量（音箱跟随它），
 `CEILING` 是 Windows 音量 100 时对应的音箱音量，`LATENCY` / `BUFFER` 是音箱端和本机的缓冲
-（修改后推流会重启约 1 秒）；`MUTE THIS PC WHILE LIVE` 只在推流期间静音电脑；音箱掉线会一直自动重连，
+（修改后推流会重启约 1 秒）；`PC OUTPUT` 列出电脑自己的输出设备（耳机、显示器、音箱），带 `>` 的是
+Windows 当前播放的设备，也就是送到 AirPlay 的声音来源，点击另一个（或按 `O`）即可切换，和任务栏的
+声音菜单效果相同，正在进行的推流会在一两秒内跟过去；`MUTE THE PC OUTPUT WHILE AIRPLAY IS LIVE`
+只在推流期间静音这个设备：勾上就只有 AirPlay 音箱出声，不勾则耳机或音箱同时出声；音箱掉线会一直自动重连，
 期间电脑自己的声音会恢复。`airout shortcut --remove` 可删除快捷方式和开机启动。
 
 终端里运行时的按键：`+` `-` 调音量，`[` `]` 把延迟调低 / 调高 50 毫秒，`m` 切换电脑静音，

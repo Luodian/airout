@@ -145,6 +145,29 @@ def test_window_runs_against_the_demo_engine():
         assert app.readouts["latency"].cget("text") == "250 ms"
         assert "speaker at 20 %" in app.notes["volume"].cget("text")
         assert "DISENGAGE" in app.switch.cget("text")
+
+        # The PC's own outputs: one is where Windows plays, and a click moves it.
+        def shown():
+            return {
+                labels[1].cget("text"): (labels[0].cget("text"), labels[2].cget("text"))
+                for labels in app._out_rows.values()
+            }
+
+        assert len(shown()) == 3
+        assert shown()["Speakers (Demo Audio)"] == (">", "-> AIRPLAY   also audible here")
+        app._toggle_mute()
+        app._pick_output("Headphones (Demo USB)")
+        for _ in range(30):
+            app.root.update()
+            time.sleep(0.02)
+        assert shown()["Headphones (Demo USB)"] == (">", "-> AIRPLAY   muted here")
+        assert shown()["Speakers (Demo Audio)"] == (" ", "")
+        assert "[x]" in app.mute.cget("text")
+        app._next_output()  # the O key
+        for _ in range(30):
+            app.root.update()
+            time.sleep(0.02)
+        assert shown()["Monitor (Demo HDMI)"][0] == ">"
         app.toggle()
         for _ in range(30):
             app.root.update()

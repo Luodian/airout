@@ -8,9 +8,85 @@ the PC's own output be muted while its sound plays on the AirPlay speaker.
 
 from __future__ import annotations
 
-from typing import Optional
+import threading
+from dataclasses import dataclass
+from typing import List, Optional
 
 from airout import config
+
+_thread = threading.local()
+
+
+@dataclass(frozen=True)
+class Output:
+    """One of the PC's own output devices, as Windows lists them."""
+
+    id: str
+    name: str
+    default: bool  # Windows plays here, so this is what gets captured
+    muted: bool
+
+
+def _com() -> None:
+    """COM has to be set up once on every thread that uses it."""
+    if getattr(_thread, "ready", False):
+        return
+    _thread.ready = True
+    try:
+        import comtypes
+
+        comtypes.CoInitialize()
+    except Exception:
+        pass  # already set up on this thread, in another mode
+
+
+def list_outputs() -> List[Output]:
+    """The output devices that are plugged in and enabled, by name."""
+    _com()
+    from comtypes import CLSCTX_ALL
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+    enumerator = AudioUtilities.GetDeviceEnumerator()
+    try:
+        default = enumerator.GetDefaultAudioEndpoint(0, 1).GetId()
+    except Exception:
+        default = None  # no output device at all
+    found = enumerator.EnumAudioEndpoints(0, 1)  # render devices, active ones
+    outputs = []
+    for index in range(found.GetCount()):
+        device = found.Item(index)
+        try:
+            ident = device.GetId()
+            name = AudioUtilities.CreateDevice(device).FriendlyName or "unnamed device"
+            endpoint = device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            muted = bool(endpoint.QueryInterface(IAudioEndpointVolume).GetMute())
+        except Exception:
+            continue  # unplugged between listing and asking
+        outputs.append(Output(ident, name, ident == default, muted))
+    outputs.sort(key=lambda output: output.name.lower())
+    return outputs
+
+
+def set_default_output(device_id: str) -> None:
+    """Make Windows play on this device, like picking it in the taskbar's sound menu.
+
+    Windows has no documented call for this; like every audio switcher, this
+    uses the one the sound settings use themselves.
+    """
+    _com()
+    import comtypes
+
+    try:
+        from pycaw.api.policyconfig import IPolicyConfig
+        from pycaw.constants import CLSID_CPolicyConfigClient
+    except ImportError as ex:
+        raise RuntimeError("switching the output device needs a newer pycaw (pip install -U pycaw)") from ex
+
+    policy = comtypes.CoCreateInstance(CLSID_CPolicyConfigClient, IPolicyConfig, comtypes.CLSCTX_ALL)
+    for role in (0, 1):  # console and multimedia: ordinary playback, not calls
+        result = policy.SetDefaultEndpoint(device_id, role)
+        if isinstance(result, int) and result != 0:
+            raise OSError(f"Windows refused to switch the output device ({result:#x})")
 
 
 def default_output_id() -> Optional[str]:

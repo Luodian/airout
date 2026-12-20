@@ -191,6 +191,8 @@ async def _drive(
                     follower.nudge(command[1])
                 elif name == "volume":
                     follower.set(command[1])
+                elif name == "look":
+                    last_look = 0.0  # the output device was just switched: do not wait to notice
                 else:
                     if name == "mute" and follower.local is not None:
                         muted = command[1] if len(command) > 1 else None
@@ -365,10 +367,13 @@ async def stream_to(
                 if action in ("quit", "stop"):
                     return action
                 if action == "device":
+                    held = local is not None and local.mute_held
                     if local is not None:
                         local.restore()  # un-mute the device that is being left
                     local = follower.local = _local_output()
-                    view.message("Windows switched to another output device; following it")
+                    if held and options.mute_local and local is not None:
+                        local.set_mute(True)  # no burst of sound on the new one meanwhile
+                    view.message("Windows now plays on another output device; following it")
                     continue
                 if action == "restart":
                     view.message(

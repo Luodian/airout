@@ -149,7 +149,8 @@ class App:
         self._preferred = config.load().get("speaker")
         self._selected: Optional[str] = self._preferred
         self._receivers: List = []
-        self._sources: List[str] = []
+        self._outputs: List = []
+        self._out_rows: dict = {}
         self._phase = "idle"
         self._texts: dict = {}
         self._volume_sent = 0.0
@@ -290,6 +291,15 @@ class App:
         self.switch.configure(pady=px(9))
         self.switch.pack(fill="x", padx=pad, pady=px(10))
 
+        # where Windows itself plays: this is the sound that goes to the receiver
+        output = self._box(root, "PC OUTPUT   click a device to make windows play there")
+        output.pack(fill="x", padx=pad, pady=(0, px(10)))
+        self.outs = tk.Frame(output.inner, bg=BG)
+        self.outs.pack(fill="x", anchor="w")
+        self.mute = self._label(output.inner, "", cursor="hand2")
+        self.mute.pack(anchor="w", pady=(px(6), 0))
+        self.mute.bind("<Button-1>", lambda event: self._toggle_mute())
+
         # dials
         control = self._box(root, "CONTROL")
         control.pack(fill="x", padx=pad)
@@ -322,14 +332,6 @@ class App:
         self.sliders["buffer"].set(self.options.buffer_ms)
         self.sliders["max_volume"].set(self.options.max_volume)
 
-        switches = tk.Frame(grid, bg=BG)
-        switches.grid(row=len(dials), column=0, columnspan=4, sticky="w", pady=(px(8), 0))
-        self.mute = self._label(switches, "", cursor="hand2")
-        self.mute.pack(side="left")
-        self.mute.bind("<Button-1>", lambda event: self._toggle_mute())
-        self.source = self._label(switches, "", fg=MID, cursor="hand2")
-        self.source.pack(side="left", padx=(px(28), 0))
-        self.source.bind("<Button-1>", lambda event: self._next_source())
 
         # numbers
         self.telemetry = self._label(root, "", fg=MID, font=self.small, anchor="w")
@@ -339,7 +341,7 @@ class App:
         log = self._box(root, "LOG")
         log.pack(fill="both", expand=True, padx=pad)
         self.log = tk.Text(
-            log.inner, height=7, width=84, bg=BG, fg=MID, font=self.small, bd=0,
+            log.inner, height=6, width=84, bg=BG, fg=MID, font=self.small, bd=0,
             highlightthickness=0, state="disabled", wrap="none", cursor="arrow",
             insertwidth=0, selectbackground=DIM, selectforeground=FG,
         )
@@ -351,8 +353,8 @@ class App:
 
         self._label(
             root,
-            "SPACE engage/disengage   UP/DOWN receiver   + - volume   [ ] latency   "
-            "M mute pc   R rescan   ESC quit",
+            "SPACE engage/disengage   UP/DOWN receiver   O pc output   + - volume   "
+            "[ ] latency   M mute pc   R rescan   ESC quit",
             fg=DIM, font=self.small,
         ).pack(anchor="w", padx=pad, pady=(px(8), px(10)))
 
@@ -455,11 +457,16 @@ class App:
     def _toggle_mute(self) -> None:
         self._send("mute", None)  # live: flips the PC's mute; idle: flips the preference
 
-    def _next_source(self) -> None:
-        if self._sources:
-            choices = [None] + self._sources
-            at = choices.index(self.options.source) if self.options.source in choices else 0
-            self._send("source", choices[(at + 1) % len(choices)])
+    def _pick_output(self, device_id: str) -> None:
+        """Make Windows play on this device (a live stream follows it)."""
+        if any(out.id == device_id and not out.default for out in self._outputs):
+            self._send("output", device_id)
+
+    def _next_output(self) -> None:
+        ids = [out.id for out in self._outputs]
+        if len(ids) > 1:
+            at = next((i for i, out in enumerate(self._outputs) if out.default), -1)
+            self._send("output", ids[(at + 1) % len(ids)])
 
     def _key(self, event) -> None:
         key, char = event.keysym, event.char
@@ -484,6 +491,8 @@ class App:
             self._send("latency_step", +LATENCY_STEP_MS)
         elif char in ("m", "M"):
             self._toggle_mute()
+        elif char in ("o", "O"):
+            self._next_output()
         elif char in ("r", "R"):
             self._send("scan")
 
@@ -523,6 +532,41 @@ class App:
                 label.grid(row=row, column=column, sticky="w", padx=(0, self._px(12)), pady=1)
                 label.bind("<Button-1>", lambda event, name=rx.name: self._select(name))
                 label.bind("<Double-Button-1>", lambda event, name=rx.name: self._select(name, True))
+
+    def _draw_outputs(self, outputs: List, phase: str) -> None:
+        """The PC's output devices: which one Windows plays on, and what happens to it."""
+        if [(out.id, out.name) for out in outputs] != [(out.id, out.name) for out in self._outputs] \
+                or not self._out_rows:
+            for child in self.outs.winfo_children():
+                child.destroy()
+                self._texts.pop(child, None)
+            self._out_rows = {}
+            if not outputs:
+                self._out_rows[None] = (self._label(self.outs, "no output device", fg=MID),)
+                self._out_rows[None][0].grid(row=0, column=0, sticky="w")
+            for row, out in enumerate(outputs):
+                labels = tuple(
+                    self._label(self.outs, "", fg=MID, cursor="hand2", anchor="w") for _ in range(3)
+                )
+                for column, label in enumerate(labels):
+                    label.grid(row=row, column=column, sticky="w", padx=(0, self._px(12)), pady=1)
+                    label.bind("<Button-1>", lambda event, ident=out.id: self._pick_output(ident))
+                self._out_rows[out.id] = labels
+        self._outputs = outputs
+        for out in outputs:
+            marker, name, status = self._out_rows[out.id]
+            if not out.default:
+                note = "muted in windows" if out.muted else ""
+            elif phase == "live":
+                note = "-> AIRPLAY   muted here" if out.muted else "-> AIRPLAY   also audible here"
+            elif phase == "connecting":
+                note = "WINDOWS PLAYS HERE   linking..."
+            else:
+                note = "WINDOWS PLAYS HERE" + ("   muted in windows" if out.muted else "")
+            colour = FG if out.default else MID
+            self._set(marker, ">" if out.default else " ", colour)
+            self._set(name, out.name, colour)
+            self._set(status, note, AMBER if out.default and phase == "live" and not out.muted else colour)
 
     def _draw_scope(self, wave, peak: float) -> None:
         if wave is None or len(wave) < 8:
@@ -567,7 +611,6 @@ class App:
         self._phase = snap.phase
         if snap.receivers is not self._receivers:
             self._receivers = snap.receivers
-            self._sources = snap.sources
             names = [rx.name for rx in self._receivers]
             if self._want_engage and self._preferred in names:
                 self._selected = self._preferred
@@ -632,10 +675,13 @@ class App:
             self._set(self.notes["buffer"], "local jitter buffer")
         self._set(self.notes["max_volume"], "speaker level at windows volume 100")
 
+        self._draw_outputs(snap.outputs, snap.phase)
         muted = snap.pc_muted if live else options.mute_local
-        self._set(self.mute, f"[{'x' if muted else ' '}] MUTE THIS PC WHILE LIVE", FG if muted else MID)
-        source = snap.capturing if live else (options.source or "default output")
-        self._set(self.source, f"SOURCE > {source}")
+        self._set(
+            self.mute,
+            f"[{'x' if muted else ' '}] MUTE THE PC OUTPUT WHILE AIRPLAY IS LIVE",
+            FG if muted else MID,
+        )
 
         # numbers
         now, used = time.perf_counter(), time.process_time()

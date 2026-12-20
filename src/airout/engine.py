@@ -2,8 +2,10 @@
 
 The window's thread only ever calls :meth:`Engine.send` (a command goes into a
 queue) and :meth:`Engine.snapshot` (numbers are read). Everything that waits on
-the network or touches an audio device happens on the engine thread, so the
-packet pacing never has to share an event loop with drawing.
+the network or streams audio happens on the engine thread, so the packet
+pacing never has to share an event loop with drawing. The one thing done on
+the caller's thread is listing and switching the PC's output devices: those
+are slow calls into Windows that the pacing should not wait for either.
 
 ``DemoEngine`` has the same surface and makes everything up; it is what
 ``airout gui --demo`` and the interface tests run against.
@@ -22,6 +24,7 @@ from typing import List, Optional
 import numpy as np
 
 from airout import hooks
+from airout.localout import Output
 from airout.player import StreamOptions, apply_setting, stream_to
 from airout.receivers import Receiver
 
@@ -36,6 +39,7 @@ class Snapshot:
     receivers: List[Receiver] = field(default_factory=list)
     target: Optional[Receiver] = None
     sources: List[str] = field(default_factory=list)
+    outputs: List[Output] = field(default_factory=list)  # the PC's own output devices
     elapsed: float = 0.0
     capturing: str = ""  # the device being captured
     volume: Optional[float] = None  # Windows volume, 0-100
@@ -67,6 +71,8 @@ class Engine:
         self._speaker_volume: Optional[float] = None
         self._pc_muted = False
         self._blocks_seen = -1
+        self._outputs: List[Output] = []
+        self._outputs_at = 0.0
 
     # --- called from the window's thread ------------------------------------
 
@@ -74,8 +80,37 @@ class Engine:
         self._thread.start()
 
     def send(self, *command) -> None:
-        """Queue a command: scan, engage <receiver>, stop, quit, or a setting."""
-        self._inbox.put(command)
+        """Queue a command: scan, engage <receiver>, stop, quit, output <id>, or a setting."""
+        if command and command[0] == "output":
+            self._switch_output(command[1])
+        else:
+            self._inbox.put(command)
+
+    def _switch_output(self, device_id: str) -> None:
+        """Make Windows play on another device. A running stream notices and follows."""
+        from airout.localout import set_default_output
+
+        name = next((out.name for out in self._outputs if out.id == device_id), "another device")
+        try:
+            set_default_output(device_id)
+        except Exception as ex:
+            self._say(f"error: could not switch the PC output: {ex}")
+        else:
+            self._say(f"pc output -> {name}")
+            self._inbox.put(("look",))  # a running stream should follow at once
+        self._outputs_at = 0.0  # look again right away
+
+    def _outputs_now(self) -> List[Output]:
+        now = time.perf_counter()
+        if now - self._outputs_at >= 1.0:
+            self._outputs_at = now
+            try:
+                from airout.localout import list_outputs
+
+                self._outputs = list_outputs()
+            except Exception:
+                pass  # keep the last list
+        return self._outputs
 
     def close(self, timeout: float = 6.0) -> None:
         """Stop streaming, put the PC's mute back, end the thread."""
@@ -89,6 +124,7 @@ class Engine:
             receivers=self._receivers,
             target=self._target,
             sources=self._sources,
+            outputs=self._outputs_now(),
             volume=self._volume,
             speaker_volume=self._speaker_volume,
             pc_muted=self._pc_muted,
@@ -252,6 +288,8 @@ class DemoEngine:
         self._volume = 34.0
         self._muted = False
         self._log: List[str] = []
+        self._outputs = ["Headphones (Demo USB)", "Monitor (Demo HDMI)", "Speakers (Demo Audio)"]
+        self._output = self._outputs[2]
 
     def start(self) -> None:
         pass
@@ -292,6 +330,9 @@ class DemoEngine:
             self.options.max_volume = float(command[1])
         elif name == "source":
             self.options.source = command[1] or None
+        elif name == "output" and command[1] in self._outputs:
+            self._output = command[1]
+            self._log.append(f"pc output -> {self._output}")
 
     def snapshot(self) -> Snapshot:
         now = time.perf_counter()
@@ -301,7 +342,7 @@ class DemoEngine:
         elif self._phase == "connecting" and now >= self._until:
             self._phase, self._started = "live", now
             self._log.append(
-                "link up: Speakers (Demo Audio) 48000 Hz -> 44100 Hz, "
+                f"link up: {self._output} 48000 Hz -> 44100 Hz, "
                 f"speaker buffer {self.options.latency_ms} ms"
             )
         snap = Snapshot(
@@ -309,6 +350,13 @@ class DemoEngine:
             receivers=self._found,
             target=self._target,
             sources=["Speakers (Demo Audio)", "Headphones (Demo USB)"],
+            outputs=[
+                Output(
+                    name, name, name == self._output,
+                    name == self._output and self._muted and self._phase == "live",
+                )
+                for name in self._outputs
+            ],
             log=self._log,
         )
         self._log = []
@@ -320,7 +368,7 @@ class DemoEngine:
             snap.wave = np.column_stack((pcm, pcm))
             snap.peak = float(np.abs(tone).max())
             snap.elapsed = now - self._started + 754
-            snap.capturing = self.options.source or "Speakers (Demo Audio)"
+            snap.capturing = self.options.source or self._output
             snap.volume = self._volume
             snap.speaker_volume = self._volume * self.options.max_volume / 100
             snap.pc_muted = self._muted
