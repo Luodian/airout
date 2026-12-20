@@ -97,3 +97,67 @@ def test_fixed_volume_ignores_windows():
     assert follower.target() == 25.0
     follower.nudge(-30)
     assert follower.target() == 0.0 and local.volume == 40.0
+
+
+def test_volume_goes_over_the_audio_connection_and_never_hangs():
+    # The remote-control channel waits for the speaker to report a change and
+    # times out when the level is already right; that must not be used, and a
+    # volume request that hangs must not hold the stream up.
+    import asyncio
+
+    from pyatv.const import Protocol
+
+    from airout import session as session_module
+    from airout.session import Session
+
+    class Direct:
+        def __init__(self):
+            self.levels = []
+
+        async def set_volume(self, level):
+            self.levels.append(level)
+
+    class Hanging:
+        async def set_volume(self, level):
+            await asyncio.sleep(60)
+
+    class Audio:
+        def __init__(self, raop):
+            self.raop = raop
+
+        def get(self, protocol):
+            return self.raop if protocol == Protocol.RAOP else None
+
+        async def set_volume(self, level):
+            raise AssertionError("the remote-control channel was used")
+
+    class Atv:
+        def __init__(self, raop):
+            self.audio = Audio(raop)
+
+    async def scenario():
+        session = Session(rx("Living Room", "10.0.0.5"), latency_ms=300, buffer_ms=30, volume=None)
+        assert await session.set_volume(40) is False  # not connected yet
+        direct = Direct()
+        session._atv = Atv(direct)
+        assert await session.set_volume(140) is True
+        assert direct.levels == [100.0]
+        session._atv = Atv(Hanging())
+        assert await session.set_volume(40) is False
+
+    session_module.VOLUME_TIMEOUT = 0.05
+    try:
+        asyncio.run(scenario())
+    finally:
+        session_module.VOLUME_TIMEOUT = 3.0
+
+
+def test_pair_member_on_the_better_network_path_goes_first():
+    from airout.player import _faster_first
+
+    inf = float("inf")
+    assert _faster_first(["a", "b"], [0.286, 0.040]) == ["b", "a"]  # clearly faster
+    assert _faster_first(["a", "b"], [0.040, 0.286]) == ["a", "b"]
+    assert _faster_first(["a", "b"], [0.012, 0.008]) == ["a", "b"]  # too close to matter
+    assert _faster_first(["a", "b"], [inf, 0.200]) == ["b", "a"]  # first one does not answer
+    assert _faster_first(["a", "b"], [inf, inf]) == ["a", "b"]

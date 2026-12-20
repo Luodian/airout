@@ -171,6 +171,7 @@ async def _drive(
     wanted = set()
     announced = False
     last_draw = 0.0
+    last_look = time.perf_counter()
     try:
         while not task.done() and not wanted:
             await asyncio.wait({task}, timeout=0.1)
@@ -207,6 +208,10 @@ async def _drive(
             if now - last_draw >= 0.25:
                 last_draw = now
                 view.draw(session, follower)
+            if now - last_look >= 1.0:
+                last_look = now
+                if _output_moved(follower, options):
+                    wanted.add("device")
     finally:
         if not task.done():
             task.cancel()
@@ -218,10 +223,75 @@ async def _drive(
             session.error = ex
             if not wanted:
                 wanted.add("error")
-    for action in ("quit", "stop", "restart", "error"):
+    for action in ("quit", "stop", "device", "restart", "error"):
         if action in wanted:
             return action
     return "ended"
+
+
+def _output_moved(follower: VolumeFollower, options: StreamOptions) -> bool:
+    """True if Windows now plays on another device than the one being captured.
+
+    Capture is tied to one output device. If the user (or Windows, when a
+    device appears) makes another one the default, the stream would carry
+    silence from then on while everything looks fine.
+    """
+    if options.source is not None:  # a device was asked for by name: stay on it
+        return False
+    captured = getattr(follower.local, "device_id", None)
+    if captured is None:
+        return False
+    from airout.localout import default_output_id
+
+    current = default_output_id()
+    return current is not None and current != captured
+
+
+def _local_output():
+    from airout.localout import LocalOutput, release_stale_mute
+
+    try:
+        release_stale_mute()
+        return LocalOutput()
+    except Exception:  # no default output device, or its volume is not reachable
+        return None
+
+
+async def _answer_time(conf, tries: int = 3, timeout: float = 1.5) -> float:
+    """Median time, in seconds, a speaker takes to accept a connection (inf: it does not)."""
+    from pyatv.const import Protocol
+
+    try:
+        service = conf.get_service(Protocol.RAOP) or conf.get_service(Protocol.AirPlay)
+        address, port = str(conf.address), service.port
+    except Exception:
+        return float("inf")
+    times = []
+    for _ in range(tries):
+        started = time.perf_counter()
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(address, port), timeout)
+        except Exception:
+            times.append(float("inf"))
+            continue
+        times.append(time.perf_counter() - started)
+        writer.close()
+    return sorted(times)[len(times) // 2]
+
+
+def _faster_first(candidates: list, times: list) -> list:
+    """Move a pair member to the front if it answers clearly faster than the first choice.
+
+    Either speaker of a pair takes the stream, but the two can sit on very
+    different Wi-Fi: one a few milliseconds away, the other hundreds. Audio
+    with a short buffer only survives on the good path.
+    """
+    best = min(range(len(candidates)), key=times.__getitem__)
+    if best == 0 or times[best] == float("inf"):
+        return candidates
+    if times[best] * 2 < times[0] and times[0] - times[best] > 0.03:
+        return [candidates[best]] + [c for i, c in enumerate(candidates) if i != best]
+    return candidates
 
 
 async def _wait(
@@ -242,14 +312,10 @@ async def stream_to(
     receiver, options: StreamOptions, view, commands: Callable[[], Iterable[Command]]
 ) -> str:
     """Stream to one receiver until the user stops. Returns quit, stop or failed."""
-    from airout.localout import LocalOutput
     from airout.session import Session
     from airout.winperf import RealtimeHints
 
-    try:
-        local = LocalOutput()
-    except Exception:  # no default output device, or its volume is not reachable
-        local = None
+    local = _local_output()
     follower = VolumeFollower(local, options.volume, options.max_volume)
     view.header(receiver, follower)
     config.save(speaker=receiver.name)
@@ -261,6 +327,17 @@ async def stream_to(
     if not receiver.leader_known:
         worked = config.load().get("address")
         candidates.sort(key=lambda conf: str(conf.address) != worked)
+    if len(candidates) > 1:
+        times = await asyncio.gather(*(_answer_time(conf) for conf in candidates))
+        ordered = _faster_first(candidates, list(times))
+        if ordered[0] is not candidates[0]:
+            slow, fast = times[0], min(times)
+            was = "no answer" if slow == float("inf") else f"{slow * 1000:.0f} ms"
+            view.message(
+                f"pair member {ordered[0].address} answers faster "
+                f"({fast * 1000:.0f} ms, the other: {was}); streaming through it"
+            )
+        candidates = ordered
     which = 0
 
     failures = 0
@@ -287,6 +364,12 @@ async def stream_to(
 
                 if action in ("quit", "stop"):
                     return action
+                if action == "device":
+                    if local is not None:
+                        local.restore()  # un-mute the device that is being left
+                    local = follower.local = _local_output()
+                    view.message("Windows switched to another output device; following it")
+                    continue
                 if action == "restart":
                     view.message(
                         f"restarting: latency {options.latency_ms} ms, "

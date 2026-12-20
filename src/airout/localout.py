@@ -10,6 +10,41 @@ from __future__ import annotations
 
 from typing import Optional
 
+from airout import config
+
+
+def default_output_id() -> Optional[str]:
+    """Identifier of the device Windows currently plays on; None if it cannot be told."""
+    try:
+        from pycaw.pycaw import AudioUtilities
+
+        # 0 = render, 1 = multimedia: the device ordinary playback goes to
+        return AudioUtilities.GetDeviceEnumerator().GetDefaultAudioEndpoint(0, 1).GetId()
+    except Exception:
+        return None
+
+
+def release_stale_mute() -> None:
+    """Undo a mute that an earlier run never got to undo.
+
+    A run that is killed, or still open when Windows shuts down, leaves the
+    device it had muted silent. The device is noted while the mute is held, so
+    that the next run can put it right.
+    """
+    held = config.load().get("held_mute")
+    if not held:
+        return
+    try:
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+        device = AudioUtilities.GetDeviceEnumerator().GetDevice(held)
+        interface = device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+        interface.QueryInterface(IAudioEndpointVolume).SetMute(0, None)
+    except Exception:
+        pass  # the device is gone; nothing to undo
+    config.save(held_mute=None)
+
 
 def _default_endpoint_volume():
     from comtypes import CLSCTX_ALL
@@ -31,6 +66,7 @@ class LocalOutput:
     """
 
     def __init__(self) -> None:
+        self.device_id = default_output_id()  # which device this object speaks for
         self._endpoint = _default_endpoint_volume()
         self._mute_before: Optional[int] = None
 
@@ -56,10 +92,12 @@ class LocalOutput:
         if muted:
             if self._mute_before is None:
                 self._mute_before = self._endpoint.GetMute()
+                if not self._mute_before and self.device_id:
+                    config.save(held_mute=self.device_id)  # see release_stale_mute
             self._endpoint.SetMute(1, None)
         else:
             self._endpoint.SetMute(0, None)
-            self._mute_before = None
+            self._forget()
 
     def toggle_mute(self) -> bool:
         self.set_mute(not self.muted)
@@ -68,4 +106,9 @@ class LocalOutput:
     def restore(self) -> None:
         if self._mute_before is not None:
             self._endpoint.SetMute(self._mute_before, None)
-            self._mute_before = None
+            self._forget()
+
+    def _forget(self) -> None:
+        if self._mute_before is not None and not self._mute_before:
+            config.save(held_mute=None)
+        self._mute_before = None

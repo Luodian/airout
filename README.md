@@ -233,7 +233,8 @@ floor - how low `--latency` can go depends on your Wi-Fi.
 - Devices that require pairing (Apple TV, or a HomePod set to "Only people sharing this
   home") are listed but cannot be streamed to yet. In the Home app, set
   *Speakers & TV access* to "Anyone on the same network".
-- If you change the default output device while streaming, restart the stream.
+- airout captures the default output device and follows it when the default changes
+  (about a second of silence). With `--source`, it stays on the device you named.
 - One speaker (or one stereo pair) at a time. No multi-room.
 - airout patches four internals of pyatv 0.18 (all in `hooks.py`); the dependency is
   pinned for that reason.

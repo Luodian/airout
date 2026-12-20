@@ -108,6 +108,19 @@ def test_quit_wins_over_restart():
     assert result == "restart" and options.latency_ms == 200
 
 
+def test_loop_notices_when_windows_plays_somewhere_else(monkeypatch):
+    # The captured device is no longer the default one: the stream must be
+    # rebuilt on the new device instead of carrying silence.
+    monkeypatch.setattr("airout.localout.default_output_id", lambda: "headphones")
+    monkeypatch.setattr(FakeLocal, "device_id", "monitor", raising=False)
+    result, *_ = _drive([[]] * 40)
+    assert result == "device"
+
+    # Not when a device was asked for by name.
+    result, *_ = _drive([[]] * 15, StreamOptions(source="monitor"))
+    assert result == "quit"
+
+
 def test_window_runs_against_the_demo_engine():
     tk = pytest.importorskip("tkinter")
     from airout import gui

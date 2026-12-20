@@ -17,6 +17,7 @@ from airout.jitter import BYTES_PER_FRAME, JitterBuffer
 from airout.receivers import Receiver
 
 AIRPLAY_RATE = 44100
+VOLUME_TIMEOUT = 3.0  # seconds a volume change may take before it is given up
 
 
 class _LiveSource(AudioSource):
@@ -112,12 +113,28 @@ class Session:
     def streaming(self) -> bool:
         return self.audio.capture is not None
 
+    def _volume_control(self):
+        """The volume control of the audio connection itself.
+
+        pyatv prefers the speaker's remote-control channel for volume. That
+        one waits up to five seconds for the speaker to report a change, and a
+        speaker that is already at the level asked for reports nothing: the
+        call then fails, and used to take the whole connection with it. The
+        audio connection answers every volume request directly.
+        """
+        audio = self._atv.audio
+        try:
+            return audio.get(Protocol.RAOP) or audio
+        except Exception:
+            return audio
+
     async def set_volume(self, level: float) -> bool:
         """Set the speaker volume (0-100). Returns False if it did not go through."""
         if self._atv is None:
             return False
+        level = max(0.0, min(100.0, float(level)))
         try:
-            await self._atv.audio.set_volume(max(0.0, min(100.0, level)))
+            await asyncio.wait_for(self._volume_control().set_volume(level), VOLUME_TIMEOUT)
         except Exception:
             return False  # a volume change that fails is not worth ending the stream
         return True
@@ -132,7 +149,9 @@ class Session:
         self._atv = await pyatv.connect(self.conf, loop, protocol=Protocol.RAOP)
         try:
             if self._initial_volume is not None:
-                await self._atv.audio.set_volume(float(self._initial_volume))
+                # Before the stream starts this only notes the level; it is
+                # sent with the stream's first request, ahead of any sound.
+                await self.set_volume(self._initial_volume)
             await self._atv.stream.stream_file(self.audio)
         finally:
             self.audio.close()
