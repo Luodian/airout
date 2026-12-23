@@ -19,7 +19,7 @@ from typing import Callable, List, Optional
 
 import numpy as np
 
-from airout import __version__, config
+from airout import __version__, config, single
 from airout.player import (
     LATENCY_STEP_MS,
     MAX_BUFFER_MS,
@@ -159,6 +159,7 @@ class App:
         self._closed = False
         self._fill = 0.0
         self.engine_target = None
+        self.claim: Optional[single.Claim] = None  # set by run(): how another start calls us
 
         try:
             # crisp text on high-DPI screens, and a taskbar button of its own
@@ -511,10 +512,23 @@ class App:
         if self._closed:
             return
         self._closed = True
+        if self.claim is not None:
+            self.claim.closing()
         self._set(self.state, "[ SHUTDOWN ]", AMBER)
         self.root.update_idletasks()
         self.engine.close()  # stops the stream and puts the PC's mute back
         self.root.destroy()
+
+    def to_front(self) -> None:
+        """Somebody started airout again: this is the window they want."""
+        self.root.deiconify()
+        self.root.lift()
+        # Windows does not always let a program take the front by itself, and
+        # the window would then open behind the others. Always-on-top may be
+        # set at any time; a moment of it is enough.
+        self.root.attributes("-topmost", True)
+        self.root.after(300, lambda: self._closed or self.root.attributes("-topmost", False))
+        self.root.focus_force()
 
     # --- drawing ------------------------------------------------------------
 
@@ -608,6 +622,8 @@ class App:
     def _tick(self) -> None:
         if self._closed:
             return
+        if self.claim is not None and self.claim.asked_to_show():
+            self.to_front()
         snap = self.engine.snapshot()
         self._ticks += 1
         options = self.options
@@ -734,6 +750,32 @@ def run(
     if sys.platform != "win32" and not demo:
         print("airout captures audio through WASAPI and only runs on Windows.")
         return 1
+    claim = None
+    if not demo:  # the demo touches neither speaker nor mute
+        claim = single.claim(single.WINDOW)
+        if claim is None:
+            return _already_running(minimized)
+    try:
+        return _run(engage, demo, minimized, mute_local, claim)
+    finally:
+        if claim is not None:
+            claim.release()
+
+
+def _already_running(minimized: bool) -> int:
+    if single.holder() != single.TERMINAL:
+        # Minimized means started at sign-in: then nobody asked to see it.
+        shown = not minimized and single.show_window()
+        print("airout is already running" + ("; here is its window." if shown else "."))
+        return 0
+    text = "airout is already running in a terminal window. Quit it there first (key: q)."
+    print(text)
+    if not minimized and sys.stdout is None:  # no console to read that in
+        ctypes.windll.user32.MessageBoxW(None, text, TITLE, 0x40)
+    return 1
+
+
+def _run(engage: bool, demo: bool, minimized: bool, mute_local: bool, claim) -> int:
     from airout.engine import DemoEngine, Engine
 
     options = saved_options()
@@ -742,6 +784,7 @@ def run(
         apply_setting(("mute", True), options)
     engine = DemoEngine(options) if demo else Engine(options)
     app = App(engine, engage=engage, minimized=minimized)
+    app.claim = claim
     try:
         app.root.mainloop()
     except KeyboardInterrupt:

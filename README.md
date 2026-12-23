@@ -66,6 +66,9 @@ makes its speakers up). `airout-gui` starts the same window without a console.
 - The scope draws the newest 10 ms packet; the line under the dials shows the local
   buffer level, dropouts, packets the speaker asked for again, drift corrections and
   the CPU the whole program is using.
+- Only one airout runs at a time, because two would fight over the speaker and the PC's
+  mute. Starting it again brings the open window to the front; `airout stream` says that
+  one is running and stops.
 - If the speaker goes away, the window keeps trying to get it back, and the PC has its
   own sound again in the meantime.
 
@@ -303,7 +306,9 @@ Windows 当前播放的设备，也就是送到 AirPlay 的声音来源，点击
 只在推流期间静音这个设备：勾上就只有 AirPlay 音箱出声，不勾则耳机或音箱同时出声；音箱掉线会一直自动重连，
 期间电脑自己的声音会恢复。音箱列表下面的 `PAIR PLAYS LEFT + RIGHT`（或按 `P`）用于 HomePod 立体声对：
 勾上时左声道送到其中一台、右声道送到另一台；不勾则只由其中一台播放全部声音。`SWAP L/R`（或按 `X`）
-交换左右——立体声对不会告诉发送端哪一台是左边，试一次就知道了。`airout shortcut --remove` 可删除快捷方式和开机启动。
+交换左右——立体声对不会告诉发送端哪一台是左边，试一次就知道了。同一时间只运行一个 airout：
+再次打开会把已有的窗口调到前面，命令行里的 `airout stream` 则会提示已在运行并退出。
+`airout shortcut --remove` 可删除快捷方式和开机启动。
 
 终端里运行时的按键：`+` `-` 调音量，`[` `]` 把延迟调低 / 调高 50 毫秒，`m` 切换电脑静音，
 `s` 停止并回到音箱列表，`q` 退出。

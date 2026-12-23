@@ -296,11 +296,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     from airout.winperf import PreciseEventLoop
 
     command = {None: _cmd_panel, "list": _cmd_list, "stream": _cmd_stream}[args.command]
+    claim = None
+    if args.command != "list":  # looking for speakers disturbs nobody
+        from airout import single
+
+        claim = single.claim(single.TERMINAL)
+        if claim is None:
+            where = "in another terminal" if single.holder() == single.TERMINAL else "as a window"
+            print(f"error: airout is already running {where}; two would fight over the speaker")
+            return 1
     try:
         with asyncio.Runner(loop_factory=PreciseEventLoop) as runner:
             return runner.run(command(args))
     except KeyboardInterrupt:
         return 0
+    finally:
+        if claim is not None:
+            claim.release()
 
 
 if __name__ == "__main__":
