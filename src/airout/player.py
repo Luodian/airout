@@ -28,7 +28,10 @@ MIN_BUFFER_MS, MAX_BUFFER_MS = 10, 200
 LATENCY_STEP_MS = 50
 VOLUME_STEP = 5
 MAX_RECONNECTS = 5
-PAIR_TRIES = 3
+PAIR_TRIES = 3  # failures in a row before one speaker of a pair has to do
+PAIR_RETRY_S = 60.0  # then how long until both are tried again; doubles each time that fails
+PAIR_RETRY_MAX_S = 1800.0
+PAIR_POLL_S = 15.0
 
 Command = Tuple
 
@@ -190,10 +193,13 @@ async def _drive(
     view,
     commands: Callable[[], Iterable[Command]],
     deadline: Optional[float],
+    pair_ready: Optional[asyncio.Task] = None,
 ) -> str:
     """Watch one session: carry out commands, sync volume, redraw.
 
-    Returns what ended the session: quit, stop, restart, error or ended.
+    Returns what ended the session: quit, stop, device, restart, pair (the
+    task ``pair_ready`` is done: both speakers can be used again), error or
+    ended.
     """
     wanted = set()
     announced = False
@@ -204,6 +210,8 @@ async def _drive(
             await asyncio.wait({task}, timeout=0.1)
             if deadline is not None and time.perf_counter() >= deadline:
                 wanted.add("quit")
+            if pair_ready is not None and pair_ready.done():
+                wanted.add("pair")
             if session.streaming and not announced:
                 announced = True
                 # Only now, so the PC is not left silent while a connection is still being made.
@@ -252,7 +260,7 @@ async def _drive(
             session.error = ex
             if not wanted:
                 wanted.add("error")
-    for action in ("quit", "stop", "device", "restart", "error"):
+    for action in ("quit", "stop", "device", "restart", "pair", "error"):
         if action in wanted:
             return action
     return "ended"
@@ -306,6 +314,37 @@ async def _answer_time(conf, tries: int = 3, timeout: float = 1.5) -> float:
         times.append(time.perf_counter() - started)
         writer.close()
     return sorted(times)[len(times) // 2]
+
+
+async def _answers(conf) -> bool:
+    """True if a speaker can be reached right now."""
+    for _ in range(2):  # one lost packet says nothing
+        if await _answer_time(conf, tries=1) != float("inf"):
+            return True
+    return False
+
+
+async def _pair_back(receiver, delay: float) -> list:
+    """Wait until both speakers of a pair can be used (again); returns the two.
+
+    Runs beside a stream that has to make do with one of them. Not before
+    ``delay`` seconds, because changing over interrupts the sound.
+    """
+    from airout.receivers import discover
+
+    await asyncio.sleep(delay)
+    while True:
+        try:
+            members = list(receiver.members)
+            if receiver.partner_missing:  # never seen so far: look for it
+                for found in await discover():
+                    if receiver.address in found.aliases and len(found.members) == 2:
+                        members = list(found.members)
+            if len(members) == 2 and all(await asyncio.gather(*map(_answers, members))):
+                return members
+        except Exception:
+            pass  # no network at the moment
+        await asyncio.sleep(PAIR_RETRY_S if receiver.partner_missing else PAIR_POLL_S)
 
 
 def _faster_first(candidates: list, times: list) -> list:
@@ -368,7 +407,14 @@ async def stream_to(
             )
         candidates = ordered
     which = 0
-    pair_failures = 0  # in a row; after a few, one speaker has to do
+    pair_failures = 0  # in a row; after a few, one speaker has to do ...
+    pair_ready: Optional[asyncio.Task] = None  # ... until this finds both again
+    pair_retry = PAIR_RETRY_S
+    if receiver.partner_missing and options.stereo:
+        view.message(
+            "the other speaker of this stereo pair was not found; "
+            "playing through one, and looking for the other meanwhile"
+        )
 
     failures = 0
     deadline = time.perf_counter() + options.duration if options.duration else None
@@ -378,6 +424,14 @@ async def stream_to(
                 # Start at the right level so the first sound is not a surprise.
                 follower.sent = follower.target()
                 sides = pair_sides(receiver, options) if pair_failures < PAIR_TRIES else None
+                waiting = sides is None and options.stereo and (
+                    receiver.partner_missing or pair_sides(receiver, options) is not None
+                )
+                if waiting and pair_ready is None:
+                    pair_ready = asyncio.create_task(_pair_back(receiver, pair_retry))
+                elif not waiting and pair_ready is not None:
+                    pair_ready.cancel()
+                    pair_ready = None
                 if sides is not None:
                     session = PairSession(
                         receiver,
@@ -399,21 +453,16 @@ async def stream_to(
                     )
                 started = time.perf_counter()
                 task = asyncio.create_task(session.run())
-                action = await _drive(session, task, follower, options, view, commands, deadline)
+                action = await _drive(
+                    session, task, follower, options, view, commands, deadline, pair_ready
+                )
                 lasted = time.perf_counter() - started
                 if sides is None and lasted > 10 and len(candidates) > 1 \
                         and session.audio.buffer is not None:
                     config.save(address=str(candidates[which].address))
-                if sides is not None:
-                    if lasted > 30 or action == "restart":
-                        pair_failures = 0
-                    elif action in ("error", "ended"):
-                        pair_failures += 1
-                        if pair_failures == PAIR_TRIES:
-                            view.message(
-                                "could not keep both speakers of the pair playing; "
-                                "going on with one (disengage and engage to try both again)"
-                            )
+                if sides is not None and lasted > 30:
+                    pair_failures = 0
+                    pair_retry = PAIR_RETRY_S
                 elif action == "restart":
                     pair_failures = 0  # settings changed: both speakers get another chance
 
@@ -427,6 +476,18 @@ async def stream_to(
                     if held and options.mute_local and local is not None:
                         local.set_mute(True)  # no burst of sound on the new one meanwhile
                     view.message("Windows now plays on another output device; following it")
+                    continue
+                if action == "pair":
+                    receiver.members = pair_ready.result()
+                    receiver.speakers = 2
+                    receiver.partner_missing = False
+                    candidates = receiver.candidates
+                    which = 0
+                    pair_ready = None
+                    pair_failures = PAIR_TRIES - 1  # one attempt: the sound is waiting
+                    pair_retry = min(PAIR_RETRY_MAX_S, pair_retry * 2)  # should it fail
+                    failures = 0
+                    view.message("both speakers of the pair can be reached; going back to stereo")
                     continue
                 if action == "restart":
                     view.message(
@@ -446,9 +507,22 @@ async def stream_to(
                     return "failed"
                 if local is not None:
                     local.restore()  # no stream, so the PC gets its own sound back meanwhile
-                single = sides is None or pair_failures >= PAIR_TRIES
                 if sides is None:
                     which = (which + 1) % len(candidates)
+                else:
+                    up = await asyncio.gather(*(_answers(conf) for conf in candidates))
+                    # With neither in reach it is the network that is gone (a
+                    # restarted router, a PC back from sleep), not the pair
+                    # that does not work: both are wanted when it returns.
+                    if any(up):
+                        pair_failures += 1
+                    if pair_failures >= PAIR_TRIES:
+                        which = up.index(True)
+                        view.message(
+                            "could not keep both speakers of the pair playing; going on "
+                            "with one, and back to both as soon as that works"
+                        )
+                single = sides is None or pair_failures >= PAIR_TRIES
                 via = f" via {candidates[which].address}" if single and len(candidates) > 1 else ""
                 delay = min(30, 2 ** min(failures, 5)) if options.persistent else 2
                 count = failures if options.persistent else f"{failures}/{MAX_RECONNECTS}"
@@ -457,5 +531,7 @@ async def stream_to(
                 if asked:
                     return asked
     finally:
+        if pair_ready is not None:
+            pair_ready.cancel()
         if local is not None:
             local.restore()

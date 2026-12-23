@@ -26,6 +26,8 @@ class Receiver:
     # sender has to be ready to try the next one.
     members: List[object] = field(default_factory=list)
     leader_known: bool = True
+    # Half of a stereo pair whose other speaker did not answer the scan.
+    partner_missing: bool = False
 
     @property
     def candidates(self) -> List[object]:
@@ -58,25 +60,25 @@ def _airplay_props(conf) -> Dict[str, str]:
     return dict(service.properties) if service else {}
 
 
-def _leaderless_pair(confs) -> bool:
-    """True if some stereo pair answered without its leader."""
-    leaders: Dict[str, bool] = {}
+def _incomplete_pair(confs) -> bool:
+    """True if some stereo pair answered with one speaker only, or without its leader."""
+    pairs: Dict[str, List[bool]] = {}
     for conf in confs:
         props = _airplay_props(conf)
         tsid = props.get("tsid")
         if tsid:
-            leaders[tsid] = leaders.get(tsid, False) or props.get("igl") == "1"
-    return not all(leaders.values())
+            pairs.setdefault(tsid, []).append(props.get("igl") == "1")
+    return any(len(leads) < 2 or not any(leads) for leads in pairs.values())
 
 
 async def discover(timeout: float = 3.0) -> List[Receiver]:
     """Scan the network. Stereo pairs are returned once, as their leader."""
     loop = asyncio.get_running_loop()
     found = {conf.identifier: conf for conf in await pyatv.scan(loop, timeout=timeout)}
-    # A scan now and then misses a device. If the one missing is the leader of
-    # a stereo pair, the pair would be addressed through the wrong speaker, so
-    # look once more before settling for that.
-    if _leaderless_pair(found.values()):
+    # A scan now and then misses a device. If that is one speaker of a stereo
+    # pair, the pair would play through the other one alone, so look once more
+    # before settling for that.
+    if _incomplete_pair(found.values()):
         for conf in await pyatv.scan(loop, timeout=timeout + 2):
             found[conf.identifier] = conf
     confs = list(found.values())
@@ -121,6 +123,7 @@ async def discover(timeout: float = 3.0) -> List[Receiver]:
                 aliases=[c.name for c in members] + [str(c.address) for c in members],
                 members=[leader] + [c for c in members if c is not leader],
                 leader_known=len(claimed) == 1,
+                partner_missing=len(members) == 1,
             )
         )
 

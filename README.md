@@ -213,7 +213,8 @@ What was done for low latency and low overhead:
   is filled with the audio that belongs at its position in time, whichever stream asks
   and whenever, so the two speakers are told to play the same instant at the same
   moment. One capture and one buffer feed both. If one speaker cannot be kept, the other
-  carries on alone. (`--one-speaker` does that from the start: the pair is then reached
+  carries on alone, and airout goes back to both once both can be reached (it looks after a
+  minute, and less often each time that fails). (`--one-speaker` does that from the start: the pair is then reached
   through its leader, and if that one refuses, the other is tried.)
 - **Nothing is polled faster than needed.** Volume and keys are checked ten times a
   second; the display is redrawn four times a second.
@@ -317,7 +318,7 @@ Windows 当前播放的设备，也就是送到 AirPlay 的声音来源，点击
 - **立体声对**：只有苹果自己的设备能把一对 HomePod 当成一个立体声设备来推流，其他发送端连上去只有其中
   一台出声。所以 airout 给两台各开一路流，左声道给一台、右声道给另一台，并让两路流共用同一条时间线
   （同一时刻的声音在两台上被安排在同一时刻播放）。两台之间实际能对得多齐取决于各自的 Wi‑Fi，没有做声学实测；
-  其中一台连不上时会自动退回只用一台。命令行里用 `--one-speaker` 只用一台，`--swap` 交换左右。
+  其中一台连不上时会先只用另一台，两台都能连上后自动恢复立体声（一分钟后开始检查）。命令行里用 `--one-speaker` 只用一台，`--swap` 交换左右。
 
 ### 优化前后对比
 
