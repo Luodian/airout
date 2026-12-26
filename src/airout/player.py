@@ -7,8 +7,8 @@ A front end supplies two things:
   call, as tuples: ``("quit",)``, ``("stop",)``, ``("volume_step", 5)``,
   ``("volume", 40)``, ``("latency", 250)``, ``("latency_step", -50)``,
   ``("buffer", 40)``, ``("max_volume", 60)``, ``("mute", True)``,
-  ``("stereo", True)``, ``("swap", True)`` (``None`` toggles those three) and
-  ``("source", "text")``.
+  ``("stereo", True)``, ``("swap", True)``, ``("game", True)`` (``None``
+  toggles those four) and ``("source", "text")``.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional, Tuple
 
-from airout import config
+from airout import config, hooks
 
 DEFAULT_LATENCY_MS = 300
 DEFAULT_BUFFER_MS = 30
@@ -28,6 +28,16 @@ MIN_BUFFER_MS, MAX_BUFFER_MS = 10, 200
 LATENCY_STEP_MS = 50
 VOLUME_STEP = 5
 MAX_RECONNECTS = 5
+
+# Game mode: a second pair of latency settings, as short as they go, which are
+# lengthened by themselves where the PC or the network cannot keep up.
+GAME_LATENCY_MS = 50
+GAME_BUFFER_MS = 25
+GAME_MAX_LATENCY_MS = 200  # as far as it goes by itself; beyond, use the normal settings
+GAME_MAX_BUFFER_MS = 60
+GAME_SETTLE_S = 5.0  # a new stream may ask for packets again while it starts
+GAME_LOSS_S = 30.0  # packets lost in this many ...
+GAME_LOSS_TIMES = 3  # ... different seconds within that time call for more latency
 PAIR_TRIES = 3  # failures in a row before one speaker of a pair has to do
 PAIR_RETRY_S = 60.0  # then how long until both are tried again; doubles each time that fails
 PAIR_RETRY_MAX_S = 1800.0
@@ -49,9 +59,27 @@ class StreamOptions:
     mute_local: bool = False
     stereo: bool = True  # a stereo pair plays left on one speaker, right on the other
     swap: bool = False  # ... the other way round
+    # In game mode latency_ms and buffer_ms are the ones in effect, which may
+    # have been raised meanwhile; these are what they start from ...
+    game: bool = False
+    game_latency_ms: int = GAME_LATENCY_MS
+    game_buffer_ms: float = GAME_BUFFER_MS
+    normal: Optional[Tuple[int, float]] = None  # ... and what to go back to afterwards
     source: Optional[str] = None
     duration: Optional[float] = None
     persistent: bool = False  # keep reconnecting for as long as it takes
+
+
+def set_game(options: StreamOptions, on: bool) -> None:
+    """Change between the normal latency settings and those for games."""
+    if on == options.game:
+        return
+    options.game = on
+    if on:
+        options.normal = (options.latency_ms, options.buffer_ms)
+        options.latency_ms, options.buffer_ms = options.game_latency_ms, options.game_buffer_ms
+    elif options.normal is not None:
+        options.latency_ms, options.buffer_ms = options.normal
 
 
 def saved_options() -> StreamOptions:
@@ -74,6 +102,11 @@ def saved_options() -> StreamOptions:
     options.mute_local = saved.get("mute_local") is True
     options.stereo = saved.get("stereo") is not False
     options.swap = saved.get("swap") is True
+    options.game_latency_ms = int(
+        number("game_latency_ms", MIN_LATENCY_MS, MAX_LATENCY_MS, GAME_LATENCY_MS)
+    )
+    options.game_buffer_ms = number("game_buffer_ms", MIN_BUFFER_MS, MAX_BUFFER_MS, GAME_BUFFER_MS)
+    set_game(options, saved.get("game") is True)
     return options
 
 
@@ -85,7 +118,16 @@ _REMEMBERED = {
     "mute": "mute_local",
     "stereo": "stereo",
     "swap": "swap",
+    "game": "game",
 }
+
+
+def _needs_restart(options: StreamOptions) -> tuple:
+    """The options a running stream cannot take on as it goes."""
+    return (
+        options.latency_ms, options.buffer_ms, options.source,
+        options.stereo, options.swap, options.game,
+    )
 
 
 def apply_setting(command: Command, options: StreamOptions) -> bool:
@@ -95,7 +137,7 @@ def apply_setting(command: Command, options: StreamOptions) -> bool:
     """
     name = command[0]
     value = command[1] if len(command) > 1 else None
-    before = (options.latency_ms, options.buffer_ms, options.source, options.stereo, options.swap)
+    before = _needs_restart(options)
     if name == "latency":
         options.latency_ms = int(_clamp(value, MIN_LATENCY_MS, MAX_LATENCY_MS))
     elif name == "latency_step":
@@ -112,16 +154,20 @@ def apply_setting(command: Command, options: StreamOptions) -> bool:
         options.stereo = (not options.stereo) if value is None else bool(value)
     elif name == "swap":
         options.swap = (not options.swap) if value is None else bool(value)
+    elif name == "game":
+        set_game(options, (not options.game) if value is None else bool(value))
     elif name == "source":
         options.source = value or None
     else:
         return False
     if name in _REMEMBERED:
         key = _REMEMBERED[name]
-        config.save(**{key: getattr(options, key)})
-    return before != (
-        options.latency_ms, options.buffer_ms, options.source, options.stereo, options.swap
-    )
+        value = getattr(options, key)
+        if options.game and key in ("latency_ms", "buffer_ms"):
+            key = f"game_{key}"  # each mode remembers its own
+            setattr(options, key, value)
+        config.save(**{key: value})
+    return before != _needs_restart(options)
 
 
 def pair_sides(receiver, options: StreamOptions) -> Optional[tuple]:
@@ -185,6 +231,55 @@ class VolumeFollower:
         return self.local is not None and self.local.muted
 
 
+class _GameWatch:
+    """Lengthens the latency settings of game mode where they turn out too short.
+
+    There are two separate things to run out of. The local buffer covers a PC
+    that is busy; it widens by itself, in the gap that a dropout makes anyway
+    (see jitter.py), and here that is only noted. The speaker's buffer covers
+    the network. A speaker does not report a dropout, but it does ask for
+    packets that got lost, and with little latency there is hardly time to
+    send them again. One such moment may pass unheard; several in half a
+    minute mean that it takes more latency, which needs a new stream.
+
+    Nothing of this is saved: a bad evening should not make every later one
+    slower. The next start begins with the short settings again.
+    """
+
+    def __init__(self, options: StreamOptions, view) -> None:
+        self._options = options
+        self._say = getattr(view, "remark", None) or view.message
+        self._from: Optional[float] = None
+        self._resent = 0
+        self._losses: list = []  # when packets got lost
+
+    def look(self, session) -> bool:
+        """Call every now and then; True if the stream should start again."""
+        options = self._options
+        now = time.perf_counter()
+        buffer = session.audio.buffer
+        if buffer is not None and buffer.target_ms > options.buffer_ms:
+            options.buffer_ms = buffer.target_ms
+            self._say(f"game mode: dropouts on this PC; buffer up to {options.buffer_ms:.0f} ms")
+        resent = hooks.stats.resent_packets
+        if self._from is None:
+            self._from = now + GAME_SETTLE_S
+            self._resent = resent  # the count goes on from earlier streams
+        if now < self._from:
+            self._resent = resent
+            return False
+        if resent > self._resent:
+            self._resent = resent
+            if not self._losses or now - self._losses[-1] >= 1.0:
+                self._losses.append(now)
+        self._losses = [at for at in self._losses if now - at < GAME_LOSS_S]
+        if len(self._losses) < GAME_LOSS_TIMES or options.latency_ms >= GAME_MAX_LATENCY_MS:
+            return False
+        options.latency_ms = min(GAME_MAX_LATENCY_MS, options.latency_ms + LATENCY_STEP_MS)
+        self._say(f"game mode: the network loses packets; latency up to {options.latency_ms} ms")
+        return True
+
+
 async def _drive(
     session,
     task: asyncio.Task,
@@ -205,6 +300,7 @@ async def _drive(
     announced = False
     last_draw = 0.0
     last_look = time.perf_counter()
+    watch = _GameWatch(options, view) if options.game else None
     try:
         while not task.done() and not wanted:
             await asyncio.wait({task}, timeout=0.1)
@@ -237,6 +333,8 @@ async def _drive(
                     if apply_setting(command, options):
                         wanted.add("restart")
                     follower.ceiling = options.max_volume
+            if watch is not None and session.streaming and not wanted and watch.look(session):
+                wanted.add("restart")
             want = follower.target() if session.streaming else None
             if want is not None and (follower.sent is None or abs(want - follower.sent) >= 0.5):
                 if await session.set_volume(want):
@@ -423,6 +521,7 @@ async def stream_to(
             while True:
                 # Start at the right level so the first sound is not a surprise.
                 follower.sent = follower.target()
+                grow_to_ms = GAME_MAX_BUFFER_MS if options.game else 0.0
                 sides = pair_sides(receiver, options) if pair_failures < PAIR_TRIES else None
                 waiting = sides is None and options.stereo and (
                     receiver.partner_missing or pair_sides(receiver, options) is not None
@@ -441,6 +540,7 @@ async def stream_to(
                         buffer_ms=options.buffer_ms,
                         volume=follower.sent,
                         source=options.source,
+                        grow_to_ms=grow_to_ms,
                     )
                 else:
                     session = Session(
@@ -449,6 +549,7 @@ async def stream_to(
                         buffer_ms=options.buffer_ms,
                         volume=follower.sent,
                         source=options.source,
+                        grow_to_ms=grow_to_ms,
                         conf=candidates[which],
                     )
                 started = time.perf_counter()

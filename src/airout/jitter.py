@@ -25,6 +25,9 @@ BYTES_PER_FRAME = 4  # 16-bit stereo
 _EMA_ALPHA = 0.01  # fill level smoothing, per captured chunk (about 1 s)
 _SLIP_GAIN = 0.0005  # frames to slip per chunk, per frame of fill error
 _MAX_DEBT = 2.0
+_PAUSE_S = 0.1  # audio that stays away longer than this was stopped, not late
+_GROW_MS = 10.0  # how much more cushion after dropouts, if that is wanted ...
+_GROW_WITHIN_S = 60.0  # ... and they come closer together than this
 
 
 def _most_alike(frames: np.ndarray) -> int:
@@ -33,21 +36,71 @@ def _most_alike(frames: np.ndarray) -> int:
     return int(np.argmin(diff))
 
 
+class _Dropouts:
+    """Counts the times the buffer ran dry, and can widen the cushion for them.
+
+    When it runs dry there is no telling why: the audio is late, or whatever
+    was playing has simply stopped. The next audio tells - late audio is there
+    within a few chunks - so that is when it is counted. The buffer has to be
+    filled again at that moment anyway, which makes it the one moment at which
+    a larger cushion costs no further interruption. A single dropout is no
+    reason for one, though; the second within a minute is.
+    """
+
+    def __init__(self, target_ms: float, grow_to_ms: float) -> None:
+        self.target_ms = float(target_ms)
+        self.count = 0
+        self._grow_to = grow_to_ms
+        self._dry = False
+        self._last = float("-inf")
+
+    def ran_dry(self) -> None:
+        self._dry = True
+
+    def audio_came(self, gap: float) -> bool:
+        """New audio, ``gap`` seconds after the last. True if the target was raised."""
+        if not self._dry:
+            return False
+        self._dry = False
+        if gap >= _PAUSE_S:
+            return False
+        self.count += 1
+        now = perf_counter()
+        again, self._last = now - self._last < _GROW_WITHIN_S, now
+        if not again or self.target_ms >= self._grow_to:
+            return False
+        self.target_ms = min(self._grow_to, self.target_ms + _GROW_MS)
+        return True
+
+
 class JitterBuffer:
-    def __init__(self, rate: int, target_ms: float, max_ms: float = 250.0) -> None:
+    def __init__(
+        self, rate: int, target_ms: float, max_ms: float = 250.0, grow_to_ms: float = 0.0
+    ) -> None:
         self._lock = threading.Lock()
         self._buf = bytearray()
-        self._target_frames = max(1, int(rate * target_ms / 1000))
-        self._target = self._target_frames * BYTES_PER_FRAME
-        self._max = int(rate * max_ms / 1000) * BYTES_PER_FRAME
         self._rate = rate
+        self._dropouts = _Dropouts(target_ms, grow_to_ms)
+        self._aim(target_ms)
+        self._max = int(rate * max_ms / 1000) * BYTES_PER_FRAME
         self._playing = False
         self._ema = float(self._target_frames)
         self._debt = 0.0
         self._last_write = 0.0
-        self.underruns = 0
         self.overruns = 0
         self.slips = 0
+
+    def _aim(self, target_ms: float) -> None:
+        self._target_frames = max(1, int(self._rate * target_ms / 1000))
+        self._target = self._target_frames * BYTES_PER_FRAME
+
+    @property
+    def underruns(self) -> int:
+        return self._dropouts.count
+
+    @property
+    def target_ms(self) -> float:
+        return self._dropouts.target_ms
 
     @property
     def fill_ms(self) -> float:
@@ -78,6 +131,8 @@ class JitterBuffer:
         # AirPlay wants big-endian samples on the wire.
         data = frames.astype(">i2").tobytes()
         with self._lock:
+            if self._dropouts.audio_came(perf_counter() - self._last_write):
+                self._aim(self._dropouts.target_ms)
             self._buf += data
             if not self._playing:
                 # Nobody is reading yet (the connection is still being set up).
@@ -101,10 +156,7 @@ class JitterBuffer:
                 self._reset_drift()
             if len(self._buf) < nbytes:
                 self._playing = False
-                # Running dry right after a write is a real underrun; running
-                # dry long after one just means nothing is being played.
-                if perf_counter() - self._last_write < 0.05:
-                    self.underruns += 1
+                self._dropouts.ran_dry()
                 return None
             data = bytes(self._buf[:nbytes])
             del self._buf[:nbytes]
@@ -133,11 +185,12 @@ class SharedBuffer:
 
     def __init__(
         self, rate: int, target_ms: float, readers: int = 2,
-        max_ms: float = 250.0, keep_ms: float = 1000.0,
+        max_ms: float = 250.0, keep_ms: float = 1000.0, grow_to_ms: float = 0.0,
     ) -> None:
         self._lock = threading.Lock()
         self._rate = rate
         self._readers = readers
+        self._dropouts = _Dropouts(target_ms, grow_to_ms)
         self._target = max(1, int(rate * target_ms / 1000))
         self._max = int(rate * max_ms / 1000)
         self._keep = int(rate * keep_ms / 1000)
@@ -150,9 +203,16 @@ class SharedBuffer:
         self._ema = float(self._target)
         self._debt = 0.0
         self._last_write = 0.0
-        self.underruns = 0
         self.overruns = 0
         self.slips = 0
+
+    @property
+    def underruns(self) -> int:
+        return self._dropouts.count
+
+    @property
+    def target_ms(self) -> float:
+        return self._dropouts.target_ms
 
     @property
     def fill_ms(self) -> float:
@@ -182,6 +242,8 @@ class SharedBuffer:
 
         data = frames.astype(">i2").tobytes()
         with self._lock:
+            if self._dropouts.audio_came(perf_counter() - self._last_write):
+                self._target = int(self._rate * self._dropouts.target_ms / 1000)
             self._buf += data
             self._written += len(frames)
             if self._origin is None:
@@ -218,10 +280,7 @@ class SharedBuffer:
             if index + nframes > self._written:
                 self._origin = None
                 self._drop_before(self._written)  # what is left was sent already: refill first
-                # Running dry right after a write is a real underrun; running
-                # dry long after one just means nothing is being played.
-                if now - self._last_write < 0.05:
-                    self.underruns += 1
+                self._dropouts.ran_dry()
                 return None
             if index < self._first:
                 return None  # from before the start, or too long ago to still have

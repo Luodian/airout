@@ -68,8 +68,9 @@ class _LiveSource(AudioSource):
 class SystemAudio(hooks.LiveInput):
     """Loopback capture feeding a jitter buffer, opened by pyatv on demand."""
 
-    def __init__(self, buffer_ms: float, source: Optional[str]) -> None:
+    def __init__(self, buffer_ms: float, source: Optional[str], grow_to_ms: float = 0.0) -> None:
         self._buffer_ms = buffer_ms
+        self._grow_to_ms = grow_to_ms
         self._source = source
         self.buffer: Optional[JitterBuffer] = None
         self.capture: Optional[LoopbackCapture] = None
@@ -80,7 +81,7 @@ class SystemAudio(hooks.LiveInput):
                 f"receiver wants {channels} channels / {sample_size * 8} bit; "
                 "only 16-bit stereo is supported"
             )
-        self.buffer = JitterBuffer(sample_rate, self._buffer_ms)
+        self.buffer = JitterBuffer(sample_rate, self._buffer_ms, grow_to_ms=self._grow_to_ms)
         self.capture = LoopbackCapture(self.buffer.write, sample_rate, self._source)
         self.capture.start()
         return _LiveSource(self, sample_rate)
@@ -101,11 +102,12 @@ class Session:
         volume: Optional[float],
         source: Optional[str] = None,
         conf=None,
+        grow_to_ms: float = 0.0,  # let dropouts widen the local buffer up to this
     ) -> None:
         self.receiver = receiver
         self.conf = conf if conf is not None else receiver.conf  # which speaker of a pair
         self.latency_ms = latency_ms
-        self.audio = SystemAudio(buffer_ms, source)
+        self.audio = SystemAudio(buffer_ms, source, grow_to_ms)
         self.error: Optional[BaseException] = None
         self._initial_volume = volume
         self._atv = None
@@ -239,8 +241,9 @@ class _ChannelInput(hooks.LiveInput):
 class PairAudio:
     """One loopback capture and one shared buffer for the two speakers of a pair."""
 
-    def __init__(self, buffer_ms: float, source: Optional[str]) -> None:
+    def __init__(self, buffer_ms: float, source: Optional[str], grow_to_ms: float = 0.0) -> None:
         self._buffer_ms = buffer_ms
+        self._grow_to_ms = grow_to_ms
         self._source = source
         self._open: list = []
         self.buffer: Optional[SharedBuffer] = None
@@ -254,7 +257,9 @@ class PairAudio:
                 "only 16-bit stereo is supported"
             )
         if self.buffer is None:
-            self.buffer = SharedBuffer(sample_rate, self._buffer_ms, readers=2)
+            self.buffer = SharedBuffer(
+                sample_rate, self._buffer_ms, readers=2, grow_to_ms=self._grow_to_ms
+            )
         source = _ChannelSource(self, channel, sample_rate)
         self._open.append(source)
         if len(self._open) == 2 and self.capture is None:
@@ -289,13 +294,14 @@ class PairSession:
         buffer_ms: float,
         volume: Optional[float],
         source: Optional[str] = None,
+        grow_to_ms: float = 0.0,
     ) -> None:
         self.receiver = receiver
         self.confs = [left, right]
         self.conf = left
         self.note = f"stereo: left = {left.name} ({left.address}), right = {right.name} ({right.address})"
         self.latency_ms = latency_ms
-        self.audio = PairAudio(buffer_ms, source)
+        self.audio = PairAudio(buffer_ms, source, grow_to_ms)
         self.error: Optional[BaseException] = None
         self._initial_volume = volume
         self._atvs: list = []

@@ -336,6 +336,13 @@ class App:
             self.readouts[key].grid(row=row, column=2)
             self.notes[key] = self._label(grid, "", fg=MID, font=self.small, anchor="w", width=46)
             self.notes[key].grid(row=row, column=3, sticky="w", padx=(px(12), 0))
+        self.game = self._label(grid, "", cursor="hand2", anchor="w")
+        self.game.grid(row=len(dials), column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+        self.game.bind("<Button-1>", lambda event: self._send("game", None))
+        self.game_note = self._label(grid, "", fg=MID, font=self.small, anchor="w")
+        self.game_note.grid(
+            row=len(dials), column=2, columnspan=2, sticky="w", padx=(px(12), 0), pady=(px(6), 0)
+        )
         self.sliders["latency"].set(self.options.latency_ms)
         self.sliders["buffer"].set(self.options.buffer_ms)
         self.sliders["max_volume"].set(self.options.max_volume)
@@ -362,7 +369,7 @@ class App:
         self._label(
             root,
             "SPACE engage/disengage   UP/DOWN receiver   O pc output   + - volume   "
-            "[ ] latency   M mute pc   P pair as l+r   X swap l/r   R rescan   ESC quit",
+            "[ ] latency   G game   M mute pc   P pair as l+r   X swap l/r   R rescan   ESC quit",
             fg=DIM, font=self.small,
         ).pack(anchor="w", padx=pad, pady=(px(8), px(10)))
 
@@ -402,7 +409,9 @@ class App:
         lower = text.lower()
         if "error" in lower or "gave up" in lower or "lost" in lower:
             tag = "bad"
-        elif "reconnect" in lower or "restarting" in lower or "requires pairing" in lower:
+        elif lower.startswith("game mode") or any(
+            word in lower for word in ("reconnect", "restarting", "requires pairing")
+        ):
             tag = "warn"
         elif lower.startswith("link up"):
             tag = "good"
@@ -499,6 +508,8 @@ class App:
             self._send("latency_step", +LATENCY_STEP_MS)
         elif char in ("m", "M"):
             self._toggle_mute()
+        elif char in ("g", "G"):
+            self._send("game", None)
         elif char in ("o", "O"):
             self._next_output()
         elif char in ("p", "P"):
@@ -702,6 +713,15 @@ class App:
             self._set(self.notes["buffer"], "local jitter buffer")
         self._set(self.notes["max_volume"], "speaker level at windows volume 100")
 
+        self._set(self.game, f"[{'x' if options.game else ' '}] GAME MODE", FG if options.game else MID)
+        start = (options.game_latency_ms, options.game_buffer_ms)
+        if not options.game:
+            note, colour = f"off   {start[0]} + {start[1]:.0f} ms, longer by itself on dropouts", MID
+        elif (options.latency_ms, options.buffer_ms) == start:
+            note, colour = "shortest latency, longer by itself on dropouts", MID
+        else:
+            note, colour = f"raised from {start[0]} + {start[1]:.0f} ms because of dropouts", AMBER
+        self._set(self.game_note, note, colour)
         self._set(
             self.stereo,
             f"[{'x' if options.stereo else ' '}] PAIR PLAYS LEFT + RIGHT",

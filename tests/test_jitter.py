@@ -42,8 +42,9 @@ def test_running_dry_means_silence_then_a_fresh_cushion():
     assert buf.read(PACKET) is not None
     assert buf.read(PACKET) is not None
     assert buf.read(PACKET) is None  # dry: 178 frames left, a packet needs 352
-    assert buf.underruns == 1
+    assert buf.underruns == 0  # late, or just the end of a sound? The next audio tells.
     buf.write(ramp(CHUNK))  # back above a packet, but below the cushion
+    assert buf.underruns == 1
     assert buf.read(PACKET) is None
     buf.write(ramp(CHUNK))
     assert buf.read(PACKET) is not None

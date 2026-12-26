@@ -25,7 +25,7 @@ import numpy as np
 
 from airout import hooks
 from airout.localout import Output
-from airout.player import StreamOptions, apply_setting, stream_to
+from airout.player import StreamOptions, apply_setting, set_game, stream_to
 from airout.receivers import Receiver
 
 SCAN_TIMEOUT = 3.0
@@ -172,6 +172,9 @@ class Engine:
     def message(self, text: str) -> None:
         self._phase = "connecting"  # every message from the loop precedes a new attempt
         self._say(text)
+
+    def remark(self, text: str) -> None:
+        self._say(text)  # the stream goes on
 
     def draw(self, session, follower) -> None:
         self._session = session
@@ -337,6 +340,9 @@ class DemoEngine:
             value = command[1] if len(command) > 1 else None
             now_on = (not getattr(self.options, name)) if value is None else bool(value)
             setattr(self.options, name, now_on)
+        elif name == "game":
+            value = command[1] if len(command) > 1 else None
+            set_game(self.options, (not self.options.game) if value is None else bool(value))
         elif name == "output" and command[1] in self._outputs:
             self._output = command[1]
             self._log.append(f"pc output -> {self._output}")

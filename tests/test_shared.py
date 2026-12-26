@@ -79,6 +79,8 @@ def test_running_dry_means_silence_and_then_a_fresh_start_not_a_repeat():
     while buf.read("b", position, 352) is not None:
         buf.read("a", position, 352)
         position += 352
+    assert buf.underruns == 0  # late, or just the end of a sound? The next audio tells.
+    buf.write(ramp(4410, 100))
     assert buf.underruns == 1
     # Not enough new audio yet: still silence, and nothing old is played again.
     buf.write(ramp(4410, 441))

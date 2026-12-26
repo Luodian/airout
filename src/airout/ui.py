@@ -22,7 +22,7 @@ from typing import Awaitable, Callable, List, Optional
 from airout import __version__, hooks
 from airout.player import LATENCY_STEP_MS, VOLUME_STEP
 
-KEYS_HELP = "keys: q quit | + - volume | [ ] latency | m mute this PC"
+KEYS_HELP = "keys: q quit | + - volume | [ ] latency | g game mode | m mute this PC"
 
 
 # --- keyboard and text helpers ----------------------------------------------
@@ -58,6 +58,7 @@ _KEY_COMMANDS = {
     "[": ("latency_step", -LATENCY_STEP_MS),
     "]": ("latency_step", +LATENCY_STEP_MS),
     "m": ("mute", None),
+    "g": ("game", None),
 }
 
 
@@ -245,7 +246,7 @@ class PanelView:
                 "",
             ]
         lines += [
-            "+ -  volume     [ ]  latency     m  mute this PC     s  stop     q  quit",
+            "+ -  volume    [ ]  latency    g  game mode    m  mute this PC    s  stop    q  quit",
             "",
             self.note,
         ]

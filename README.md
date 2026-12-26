@@ -52,6 +52,8 @@ makes its speakers up). `airout-gui` starts the same window without a console.
   speaker level that Windows 100 stands for.
 - **LATENCY** and **BUFFER** are the speaker-side and local buffers. Changing either
   restarts the stream, which takes about a second.
+- **GAME MODE** (or `G`) switches to the shortest latency and lengthens it by itself
+  where that turns out to be too short (see [Game mode](#game-mode)).
 - **PC OUTPUT** lists this PC's own output devices (headphones, monitor, speakers). The
   marked one is where Windows plays, and so what goes to the receiver. Click another one
   (or press `O`) to make Windows play there instead, exactly like the taskbar's sound
@@ -106,6 +108,7 @@ Keys while streaming:
 | --- | --- |
 | `+` / `-` | volume up / down |
 | `[` / `]` | latency down / up by 50 ms (the stream restarts, about a second) |
+| `g` | game mode on / off |
 | `m` | mute / unmute this PC's own output |
 | `s` | stop and go back to the speaker list (panel only) |
 | `q` or `Esc` | quit |
@@ -115,6 +118,7 @@ Options for `airout stream`:
 | Option | Meaning |
 | --- | --- |
 | `--latency MS` | How far ahead the speaker buffers. Default 300, or what you last tuned. |
+| `--game` / `--no-game` | Shortest latency, lengthened by itself on dropouts. Default: as last set. |
 | `--mute-local` | Mute this PC's own speakers while streaming; restored on exit. |
 | `--max-volume 1-100` | Speaker level that Windows volume 100 stands for. Default 50. |
 | `--volume 0-100` | Keep the speaker at this level instead of following Windows. |
@@ -160,7 +164,33 @@ ask for again; if it climbs steadily, the network is not keeping up with the lat
 you chose.
 
 A few hundred milliseconds is fine for music and podcasts. For video, use the player's
-audio-delay setting to bring picture and sound back together. It is too much for games.
+audio-delay setting to bring picture and sound back together. For games there is a mode
+of its own.
+
+### Game mode
+
+`G` in the window or the terminal, or `airout stream --game`. It has settings of its own,
+50 ms at the speaker and 25 ms here, which with the capture add up to about 85 ms instead
+of 340. Switching it off brings back the ones you use for music. What you set with the
+dials while it is on is remembered for game mode only.
+
+Settings that short do not suit every PC and network, so airout watches two things:
+
+- **Dropouts on the PC** (a game that takes all of the CPU): the second one within a
+  minute widens the local buffer by 10 ms, up to 60. That happens inside the gap the
+  dropout makes anyway; the stream goes on.
+- **Packets lost on the network**: when the speaker has to ask for packets again in three
+  different seconds out of 30, its buffer gets 50 ms more, up to 200. That restarts the
+  stream, about a second of silence.
+
+The log says so when it happens. Nothing of it is saved: the next start, or switching
+game mode off and on, begins with the short settings again.
+
+Two limits. A speaker does not report its own dropouts, so packets that arrive late
+rather than never go unnoticed; if you hear gaps and the log stays quiet, press `]`. And
+the 85 ms are the sum of what airout asks for - whether a speaker really plays that soon
+has not been measured. For games where every hundredth of a second counts, wired
+headphones remain the better choice.
 
 ## How it is built
 
@@ -310,7 +340,7 @@ Windows 当前播放的设备，也就是送到 AirPlay 的声音来源，点击
 再次打开会把已有的窗口调到前面，命令行里的 `airout stream` 则会提示已在运行并退出。
 `airout shortcut --remove` 可删除快捷方式和开机启动。
 
-终端里运行时的按键：`+` `-` 调音量，`[` `]` 把延迟调低 / 调高 50 毫秒，`m` 切换电脑静音，
+终端里运行时的按键：`+` `-` 调音量，`[` `]` 把延迟调低 / 调高 50 毫秒，`g` 开关游戏模式，`m` 切换电脑静音，
 `s` 停止并回到音箱列表，`q` 退出。
 
 - **音量**：音箱音量跟随 Windows 系统音量。键盘音量键、任务栏音量条、静音键都直接作用在音箱上。
@@ -318,6 +348,12 @@ Windows 当前播放的设备，也就是送到 AirPlay 的声音来源，点击
   想固定音箱音量，用 `--volume 0-100`。
 - **延迟**：默认让音箱缓冲 300 毫秒（pyatv 原本是 1500 毫秒），本机另有约 35 毫秒。
   网络好可以用 `[` 往下调，直到声音开始断续，再调回一两档；调好的值会被记住。
+- **游戏模式**：窗口或终端里按 `G`，或 `airout stream --game`。它有自己的一组设置：音箱端 50 毫秒、
+  本机 25 毫秒，加上采集合计约 85 毫秒（默认设置约 340 毫秒）；关掉就回到平时听音乐的设置。
+  电脑太忙而断音时（一分钟内第二次），本机缓冲自动加 10 毫秒，最多到 60，不用重启推流；
+  网络持续丢包时，音箱端自动加 50 毫秒，最多到 200，推流会重启约 1 秒。自动调高的值不会保存，
+  下次启动或重新开关游戏模式又从最短开始。音箱不会报告自己断音，所以如果听到断续而日志里没有提示，
+  请按 `]` 手动调高。85 毫秒是各环节相加的结果，没有用麦克风实测；对反应要求极高的游戏，还是有线耳机更好。
   界面里的 packets resent 是音箱要求重发的包数，持续上涨说明延迟设得太低。
 - **看视频**：延迟无法完全消除，请在播放器里设置音频延迟补偿来对齐画面。
 - **立体声对**：只有苹果自己的设备能把一对 HomePod 当成一个立体声设备来推流，其他发送端连上去只有其中

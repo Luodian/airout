@@ -26,6 +26,7 @@ from airout.player import (
     MIN_BUFFER_MS,
     MIN_LATENCY_MS,
     saved_options,
+    set_game,
     stream_to,
 )
 
@@ -86,6 +87,11 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         metavar="MS",
         help=f"local jitter buffer (default: the value used last, else {DEFAULT_BUFFER_MS})",
+    )
+    p_stream.add_argument(
+        "--game",
+        action=argparse.BooleanOptionalAction,
+        help="shortest latency, lengthened by itself on dropouts (default: as last set)",
     )
     p_stream.add_argument(
         "--volume",
@@ -188,6 +194,8 @@ def _stream_options(args):
         options.stereo = False
     if args.swap is not None:
         options.swap = args.swap
+    if args.game is not None:
+        set_game(options, args.game)
     options.source = args.source
     options.duration = args.duration
     checks = (
